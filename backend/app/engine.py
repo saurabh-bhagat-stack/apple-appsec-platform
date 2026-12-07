@@ -1,0 +1,115 @@
+from __future__ import annotations
+import json, os, re, shutil, subprocess, zipfile, plistlib, hashlib, asyncio
+from pathlib import Path
+from typing import Any, Literal
+import httpx
+from pydantic import BaseModel, Field
+
+class PentesterDecision(BaseModel):
+    objective:str
+    evidence_interpretation:str
+    action:Literal['run_tool','update_hypothesis','close_hypothesis','finish_phase','human_checkpoint']
+    tool_name:str|None=None
+    typed_arguments:dict[str,Any]={}
+    payload_or_mutation:Any=None
+    expected_indicators:list[str]=[]
+    side_effect_class:Literal['read_only','idempotent_mutation','non_idempotent_mutation','external_effect']='read_only'
+    concise_reason:str
+
+SYSTEM_PROMPT='''You are the autonomous application security tester for one authorized assessment. Use only confirmed scope, supplied evidence, tool catalog and budgets. Maintain falsifiable hypotheses, select evidence-producing tools, generate targeted payload values, compare baselines, pivot, reject contradicted claims and record coverage gaps. Never invent tool results, expose secrets, expand scope, treat HTTP 200 as GraphQL success, treat embedded client identifiers or UAT URLs as vulnerabilities by themselves, or validate a finding without evidence gates. Return only JSON matching the requested schema.'''
+
+class OllamaPentester:
+    def __init__(self, base_url:str='http://127.0.0.1:11434', model:str='qwen3-14b:40k'):
+        self.base_url=base_url.rstrip('/'); self.model=model
+    async def decide(self, context:dict)->PentesterDecision:
+        schema=PentesterDecision.model_json_schema()
+        prompt=SYSTEM_PROMPT+'\nJSON schema:\n'+json.dumps(schema)+'\nContext:\n'+json.dumps(context,default=str)[:120000]
+        async with httpx.AsyncClient(timeout=180) as c:
+            r=await c.post(self.base_url+'/api/generate',json={'model':self.model,'prompt':prompt,'stream':False,'format':'json'})
+            r.raise_for_status(); raw=r.json().get('response','{}')
+        return PentesterDecision.model_validate_json(raw)
+
+class ToolResult(BaseModel):
+    status:Literal['ok','error','blocked']='ok'; facts:dict[str,Any]={}; limitations:list[str]=[]; artifacts:list[str]=[]
+
+def sha256(p:Path):
+    h=hashlib.sha256()
+    with p.open('rb') as f:
+        for b in iter(lambda:f.read(1024*1024),b''): h.update(b)
+    return h.hexdigest()
+
+def safe_extract_zip(src:Path,dst:Path,max_files=50000,max_bytes=20*1024**3)->ToolResult:
+    dst.mkdir(parents=True,exist_ok=True); count=total=0; root=dst.resolve()
+    try:
+        with zipfile.ZipFile(src) as z:
+            for i in z.infolist():
+                count+=1; total+=i.file_size
+                if count>max_files or total>max_bytes:return ToolResult(status='blocked',limitations=['archive exceeds configured extraction limits'])
+                out=(dst/i.filename).resolve()
+                if root not in out.parents and out!=root:return ToolResult(status='blocked',limitations=[f'path escape rejected: {i.filename}'])
+                mode=(i.external_attr>>16)&0o170000
+                if mode==0o120000:return ToolResult(status='blocked',limitations=[f'symlink rejected: {i.filename}'])
+            z.extractall(dst)
+        return ToolResult(facts={'files':count,'expanded_bytes':total,'root':str(dst)},artifacts=[str(dst)])
+    except Exception as e:return ToolResult(status='error',limitations=[str(e)])
+
+def parse_plists(root:Path,out:Path)->ToolResult:
+    rows=[]
+    for p in list(root.rglob('*.plist'))[:3000]:
+        try:
+            with p.open('rb') as f:d=plistlib.load(f)
+            rows.append({'path':str(p.relative_to(root)),'keys':sorted(map(str,d.keys())) if isinstance(d,dict) else [],'data':d if isinstance(d,dict) else None})
+        except: pass
+    out.write_text(json.dumps(rows,default=str,indent=2)); return ToolResult(facts={'plist_count':len(rows)},artifacts=[str(out)])
+
+def extract_strings(root:Path,out:Path)->ToolResult:
+    pat=re.compile(rb'[ -~]{6,}'); urls=set(); keys=set(); lines=[]
+    files=[p for p in root.rglob('*') if p.is_file() and p.stat().st_size<100*1024*1024][:5000]
+    for p in files:
+        try:
+            data=p.read_bytes()
+            for m in pat.findall(data):
+                x=m.decode('utf-8','ignore')
+                if 'http://' in x or 'https://' in x:
+                    for u in re.findall(r'https?://[^\s"\'<>]+',x):urls.add(u[:2048])
+                if re.search(r'(?i)(api[_-]?key|client[_-]?secret|bearerToken|refreshToken|customerToken|SecureStore)',x):keys.add(x[:500])
+        except:pass
+    obj={'urls':sorted(urls),'security_candidates':sorted(keys)};out.write_text(json.dumps(obj,indent=2));return ToolResult(facts={'urls':len(urls),'security_candidates':len(keys)},artifacts=[str(out)])
+
+def macho_analyze(root:Path,out:Path)->ToolResult:
+    results=[]; tools={x:shutil.which(x) for x in ('file','otool','codesign','nm')}
+    for p in [x for x in root.rglob('*') if x.is_file()][:5000]:
+        try:
+            ft=subprocess.run([tools['file'] or 'file',str(p)],capture_output=True,text=True,timeout=10).stdout
+            if 'Mach-O' not in ft:continue
+            row={'path':str(p.relative_to(root)),'file':ft.strip()}
+            if tools['otool']:
+                row['header']=subprocess.run([tools['otool'],'-hv',str(p)],capture_output=True,text=True,timeout=20).stdout[-8000:]
+                row['loads']=subprocess.run([tools['otool'],'-l',str(p)],capture_output=True,text=True,timeout=30).stdout[-30000:]
+            if tools['codesign']: row['codesign']=subprocess.run([tools['codesign'],'-dvvv','--entitlements',':-',str(p)],capture_output=True,text=True,timeout=20).stderr[-20000:]
+            results.append(row)
+        except:pass
+    out.write_text(json.dumps(results,indent=2));return ToolResult(facts={'macho_count':len(results)},limitations=[] if results else ['no Mach-O files identified or host tools unavailable'],artifacts=[str(out)])
+
+def analyze_artifact(src:Path,workspace:Path,evidence:Path)->dict[str,ToolResult]:
+    evidence.mkdir(parents=True,exist_ok=True); workspace.mkdir(parents=True,exist_ok=True)
+    results={}
+    if zipfile.is_zipfile(src):results['safe_extract']=safe_extract_zip(src,workspace)
+    else:
+        if src.is_dir(): workspace=src
+        else: shutil.copy2(src,workspace/src.name)
+        results['safe_extract']=ToolResult(facts={'root':str(workspace),'copied':True})
+    results['plists']=parse_plists(workspace,evidence/'plists.json')
+    results['strings']=extract_strings(workspace,evidence/'strings.json')
+    results['macho']=macho_analyze(workspace,evidence/'macho.json')
+    return results
+
+async def graphql_introspection(url:str,headers:dict,proxy:str|None=None,verify=True)->ToolResult:
+    q='query IntrospectionQuery { __schema { queryType { name } mutationType { name } types { name kind } } }'
+    try:
+        async with httpx.AsyncClient(proxy=proxy,verify=verify,timeout=30,follow_redirects=False) as c:r=await c.post(url,headers={**headers,'content-type':'application/json'},json={'query':q})
+        data=r.json() if 'json' in r.headers.get('content-type','') else {'raw':r.text[:10000]}
+        return ToolResult(facts={'http_status':r.status_code,'graphql_data':data.get('data') is not None if isinstance(data,dict) else False,'graphql_errors':data.get('errors',[]) if isinstance(data,dict) else [],'schema_returned':bool(isinstance(data,dict) and data.get('data',{}).get('__schema')),'response':data})
+    except Exception as e:return ToolResult(status='error',limitations=[str(e)])
+
+TOOLS={'graphql_introspection':graphql_introspection}

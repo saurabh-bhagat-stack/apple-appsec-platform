@@ -1,0 +1,639 @@
+from __future__ import annotations
+import asyncio, hashlib, json, os, shutil, sqlite3, subprocess, time, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+from urllib.request import Request, urlopen
+from fastapi import FastAPI, UploadFile, File, HTTPException, Header
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, HttpUrl
+
+ROOT=Path(__file__).resolve().parents[2]
+DATA=Path(os.getenv('APPLE_APPSEC_DATA', Path.home()/"Library/Application Support/AppleAppSec"))
+DB=DATA/'app.db'; ASSESS=DATA/'assessments'; EVENTS: dict[str, asyncio.Queue]={}
+DATA.mkdir(parents=True, exist_ok=True); ASSESS.mkdir(parents=True, exist_ok=True)
+
+def conn():
+    c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
+
+def init_db():
+    with conn() as c:
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS assessments(id TEXT PRIMARY KEY,name TEXT,environment TEXT,status TEXT,model TEXT,transport TEXT,created_at TEXT,updated_at TEXT,scope_version INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY,assessment_id TEXT,type TEXT,path TEXT,sha256 TEXT,size INTEGER,platform TEXT,created_at TEXT);
+        CREATE TABLE IF NOT EXISTS targets(id TEXT PRIMARY KEY,assessment_id TEXT,url TEXT,host TEXT,base_path TEXT,kind TEXT,source TEXT,decision TEXT DEFAULT 'unconfirmed');
+        CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,assessment_id TEXT,status TEXT,phase TEXT,current_objective TEXT,created_at TEXT,updated_at TEXT);
+        CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY,assessment_id TEXT,kind TEXT,summary TEXT,path TEXT,sha256 TEXT,created_at TEXT);
+        CREATE TABLE IF NOT EXISTS hypotheses(id TEXT PRIMARY KEY,assessment_id TEXT,class TEXT,claim TEXT,status TEXT,reason TEXT,created_at TEXT,updated_at TEXT);
+        CREATE TABLE IF NOT EXISTS findings(id TEXT PRIMARY KEY,assessment_id TEXT,title TEXT,severity TEXT,status TEXT,description TEXT,evidence_ids TEXT,created_at TEXT);
+        CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,assessment_id TEXT,type TEXT,summary TEXT,payload TEXT,created_at TEXT);
+        ''')
+init_db()
+
+def now(): return datetime.now(timezone.utc).isoformat()
+def uid(prefix): return f"{prefix}-{uuid.uuid4()}"
+def rowdict(r): return dict(r) if r else None
+def emit(aid, typ, summary, payload=None):
+    with conn() as c: c.execute('INSERT INTO events(assessment_id,type,summary,payload,created_at) VALUES(?,?,?,?,?)',(aid,typ,summary,json.dumps(payload or {}),now()))
+    q=EVENTS.setdefault(aid,asyncio.Queue())
+    try:q.put_nowait({'type':typ,'summary':summary,'payload':payload or {},'timestamp':now()})
+    except:pass
+
+def sha256(path):
+    h=hashlib.sha256()
+    with open(path,'rb') as f:
+        for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
+    return h.hexdigest()
+
+def detect_type(name):
+    n=name.lower()
+    for ext,typ,plat in [('.ipa','ipa','ios'),('.pkg','pkg','macos'),('.dmg','dmg','macos'),('.xcarchive','xcarchive','unknown'),('.app','app','unknown'),('.har','har','api'),('.json','json','unknown'),('.zip','zip','unknown')]:
+        if n.endswith(ext):return typ,plat
+    return 'file','unknown'
+
+class AssessmentCreate(BaseModel):
+    name:str=Field(min_length=1,max_length=120); environment:Literal['production','uat','staging','integration','sandbox','unknown']='unknown'; model_name:str='qwen3-14b:40k'; transport:dict[str,Any]={'mode':'direct'}
+class ScopeDecision(BaseModel): target_id:str; decision:Literal['active','passive_only','excluded']
+class ScopeConfirm(BaseModel): targets:list[ScopeDecision]; capability_profile:str='internal_disposable_uat'
+class HttpProbe(BaseModel): target_id:str; method:str='GET'; path:str=''; headers:dict[str,str]={}; body:Any=None
+
+app=FastAPI(title='Apple AppSec Platform',version='0.1.0')
+
+@app.get('/api/system/health')
+def health():
+    tools={x:shutil.which(x) for x in ['git','python3','node','npm','codesign','otool','security','xcrun','pkgutil','hdiutil','xar','sqlite3','ssh','scp']}
+    ollama=False
+    try:
+        with urlopen(os.getenv('OLLAMA_URL','http://127.0.0.1:11434')+'/api/tags',timeout=2) as r: ollama=r.status==200
+    except: pass
+    return {'status':'ok','data_dir':str(DATA),'database':str(DB),'ollama':ollama,'tools':tools}
+
+@app.get('/api/models')
+def models():
+    try:
+        with urlopen(os.getenv('OLLAMA_URL','http://127.0.0.1:11434')+'/api/tags',timeout=5) as r:return json.load(r)
+    except Exception as e:return {'models':[],'error':str(e)}
+
+@app.post('/api/assessments')
+def create_assessment(x:AssessmentCreate):
+    aid=uid('ASM'); t=now(); transport=json.dumps(x.transport)
+    with conn() as c:c.execute('INSERT INTO assessments VALUES(?,?,?,?,?,?,?,?,0)',(aid,x.name,x.environment,'draft',x.model_name,transport,t,t))
+    (ASSESS/aid/'inputs').mkdir(parents=True); (ASSESS/aid/'evidence'/'raw').mkdir(parents=True); (ASSESS/aid/'evidence'/'redacted').mkdir(parents=True); (ASSESS/aid/'workspace').mkdir(parents=True)
+    emit(aid,'assessment.created','Assessment created')
+    return {'data':rowdict(conn().execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone())}
+
+@app.get('/api/assessments')
+def list_assessments():
+    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM assessments ORDER BY created_at DESC')]}
+@app.get('/api/assessments/{aid}')
+def get_assessment(aid:str):
+    with conn() as c:
+        a=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
+        if not a:raise HTTPException(404,'assessment not found')
+        return {'data':dict(a)}
+
+@app.post('/api/assessments/{aid}/artifacts')
+async def upload_artifact(aid:str,file:UploadFile=File(...)):
+    with conn() as c:
+        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
+    safe=Path(file.filename or 'artifact.bin').name; dst=ASSESS/aid/'inputs'/safe
+    with open(dst,'wb') as f:
+        while b:=await file.read(1024*1024): f.write(b)
+    typ,platform=detect_type(safe); arid=uid('ART')
+    with conn() as c:c.execute('INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?)',(arid,aid,typ,str(dst),sha256(dst),dst.stat().st_size,platform,now()))
+    emit(aid,'artifact.ingested',f'Artifact ingested: {safe}',{'artifact_id':arid,'type':typ,'platform':platform})
+    return {'data':rowdict(conn().execute('SELECT * FROM artifacts WHERE id=?',(arid,)).fetchone())}
+
+@app.get('/api/assessments/{aid}/artifacts')
+def artifacts(aid:str):
+    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]}
+
+def passive_worker(aid,runid):
+    try:
+        emit(aid,'run.state','Passive analysis started',{'run_id':runid})
+        with conn() as c: arts=[dict(r) for r in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]
+        urls=[]
+        for ar in arts:
+            pth=Path(ar['path']); out=ASSESS/aid/'evidence'/'raw'/f"{ar['id']}_strings.txt"
+            data=''
+            if pth.stat().st_size<50*1024*1024:
+                try:data=pth.read_bytes().decode('utf-8','ignore')
+                except:data=''
+            import re
+            found=sorted(set(re.findall(r'https?://[^\s"\'<>]+',data)))[:500]
+            urls += [(u,ar['id']) for u in found]
+            out.write_text('\n'.join(found),errors='ignore')
+            evid=uid('EV');
+            with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(evid,aid,'artifact-url-scan',f'{len(found)} URL candidates from {pth.name}',str(out),sha256(out),now()))
+            emit(aid,'evidence.created',f'URL scan completed for {pth.name}',{'evidence_id':evid,'count':len(found)})
+        from urllib.parse import urlparse
+        with conn() as c:
+            for u,src in urls:
+                z=urlparse(u); tid=uid('TGT'); c.execute('INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source) VALUES(?,?,?,?,?,?,?)',(tid,aid,u,z.hostname or '',z.path or '/', 'graphql' if 'graphql' in u.lower() else 'http',src))
+            c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid));c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('paused','WAIT_SCOPE',now(),runid))
+        emit(aid,'checkpoint.required','Confirm discovered targets for active testing',{'run_id':runid})
+    except Exception as e:
+        with conn() as c:c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('failed',now(),runid))
+        emit(aid,'error',str(e),{'run_id':runid})
+
+@app.post('/api/assessments/{aid}/passive-analysis')
+async def start_passive(aid:str):
+    rid=uid('RUN');t=now()
+    with conn() as c:c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PASSIVE_RECON','Profile application and discover targets',t,t))
+    asyncio.create_task(asyncio.to_thread(passive_worker,aid,rid))
+    return {'data':rowdict(conn().execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone())}
+
+@app.get('/api/assessments/{aid}/targets')
+def list_targets(aid:str):
+    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM targets WHERE assessment_id=? ORDER BY host,base_path',(aid,))]}
+@app.put('/api/assessments/{aid}/scope')
+def confirm_scope(aid:str,x:ScopeConfirm):
+    with conn() as c:
+        for d in x.targets:c.execute('UPDATE targets SET decision=? WHERE id=? AND assessment_id=?',(d.decision,d.target_id,aid))
+        c.execute('UPDATE assessments SET scope_version=scope_version+1,status=?,updated_at=? WHERE id=?',('ready',now(),aid))
+    emit(aid,'scope.confirmed','Assessment scope confirmed',{'profile':x.capability_profile})
+    return {'data':{'confirmed':True}}
+
+@app.post('/api/assessments/{aid}/runs')
+def start_run(aid:str):
+    rid=uid('RUN');t=now()
+    with conn() as c:
+        active=c.execute("SELECT id FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchall()
+        if not active:raise HTTPException(400,'no active targets confirmed')
+        c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PENTEST_LOOP','Build hypotheses and run evidence-driven tests',t,t))
+    emit(aid,'qwen.decision','Assessment pentest loop started',{'run_id':rid})
+    return {'data':rowdict(conn().execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone())}
+
+@app.get('/api/assessments/{aid}/runs')
+def runs(aid:str):
+    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM runs WHERE assessment_id=? ORDER BY created_at DESC',(aid,))]}
+@app.get('/api/assessments/{aid}/evidence')
+def evidence(aid:str):
+    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM evidence WHERE assessment_id=? ORDER BY created_at DESC',(aid,))]}
+@app.get('/api/assessments/{aid}/hypotheses')
+def hypotheses(aid:str):
+    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,))]}
+@app.get('/api/assessments/{aid}/findings')
+def findings(aid:str):
+    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM findings WHERE assessment_id=?',(aid,))]}
+@app.get('/api/assessments/{aid}/events')
+async def event_stream(aid:str):
+    async def gen():
+        with conn() as c: old=[dict(r) for r in c.execute('SELECT * FROM events WHERE assessment_id=? ORDER BY seq',(aid,))]
+        for e in old: yield f"data: {json.dumps(e)}\n\n"
+        q=EVENTS.setdefault(aid,asyncio.Queue())
+        while True:
+            try:e=await asyncio.wait_for(q.get(),15);yield f"data: {json.dumps(e)}\n\n"
+            except asyncio.TimeoutError:yield ': keepalive\n\n'
+    return StreamingResponse(gen(),media_type='text/event-stream')
+
+@app.post('/api/assessments/{aid}/http-probe')
+async def http_probe(aid:str,x:HttpProbe):
+    import httpx
+    with conn() as c:t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone();a=c.execute('SELECT transport FROM assessments WHERE id=?',(aid,)).fetchone()
+    if not t:raise HTTPException(403,'target is not active in confirmed scope')
+    base=t['url']; from urllib.parse import urljoin,urlparse
+    url=urljoin(base,x.path); z=urlparse(url)
+    if z.hostname!=t['host']:raise HTTPException(403,'destination leaves confirmed target')
+    transport=json.loads(a['transport'] or '{}'); proxy=transport.get('proxy_url') if transport.get('mode')=='burp' else None
+    started=time.perf_counter()
+    async with httpx.AsyncClient(proxy=proxy,verify=transport.get('verify_tls',True),follow_redirects=False,timeout=30) as client:
+        r=await client.request(x.method,url,headers=x.headers,json=x.body if isinstance(x.body,(dict,list)) else None,content=x.body if isinstance(x.body,str) else None)
+    elapsed=time.perf_counter()-started; body=r.text[:100000]
+    path=ASSESS/aid/'evidence'/'raw'/f"{uid('HTTP')}.json"; path.write_text(json.dumps({'request':{'method':x.method,'url':url,'headers':'[REDACTED]'},'response':{'status':r.status_code,'headers':dict(r.headers),'body':body},'elapsed':elapsed},indent=2))
+    evid=uid('EV');
+    with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(evid,aid,'http',f'{x.method} {url} -> {r.status_code}',str(path),sha256(path),now()))
+    emit(aid,'evidence.created',f'HTTP evidence captured: {r.status_code}',{'evidence_id':evid,'elapsed':elapsed})
+    return {'data':{'evidence_id':evid,'status_code':r.status_code,'headers':dict(r.headers),'body_preview':body[:4000],'elapsed':elapsed}}
+
+@app.get('/api/evidence/{eid}/download')
+def download_evidence(eid:str):
+    with conn() as c:e=c.execute('SELECT path FROM evidence WHERE id=?',(eid,)).fetchone()
+    if not e:raise HTTPException(404,'evidence not found')
+    return FileResponse(e['path'])
+
+
+
+from backend.app.engine import analyze_artifact, OllamaPentester, PentesterDecision, graphql_introspection
+from backend.app.reporting import build_pdf
+
+with conn() as c:
+    for sql in [
+      "CREATE TABLE IF NOT EXISTS coverage(id TEXT PRIMARY KEY,assessment_id TEXT,control TEXT,status TEXT,evidence_ids TEXT,limitations TEXT)",
+      "CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY,assessment_id TEXT,format TEXT,path TEXT,sha256 TEXT,created_at TEXT)"]:
+        c.execute(sql)
+
+async def agent_loop(aid,rid):
+    with conn() as c:
+        a=dict(c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()); targets=[dict(x) for x in c.execute("SELECT * FROM targets WHERE assessment_id=? AND decision='active'",(aid,))]
+    model=OllamaPentester(model=a['model'])
+    emit(aid,'qwen.decision','Qwen pentester loop started',{'run_id':rid})
+    for idx,t in enumerate(targets[:50]):
+        context={'application_profile':{'environment':a['environment']},'confirmed_target':t,'coverage_gaps':['baseline','graphql_introspection' if t['kind']=='graphql' else 'http_baseline'],'allowed_tools':['graphql_introspection'] if t['kind']=='graphql' else [],'previous_attempts':[]}
+        try:
+            if t['kind']=='graphql':
+                decision=await model.decide(context)
+            else:
+                decision=PentesterDecision(objective='Establish target baseline',evidence_interpretation='Target is confirmed but no request evidence exists.',action='finish_phase',concise_reason='No specialized safe tool is registered for this target type.')
+            emit(aid,'qwen.decision',decision.concise_reason,decision.model_dump())
+            if decision.action=='run_tool' and decision.tool_name=='graphql_introspection' or (t['kind']=='graphql' and decision.action!='close_hypothesis'):
+                transport=json.loads(a['transport'] or '{}'); proxy=transport.get('proxy_url') if transport.get('mode')=='burp' else None
+                result=await graphql_introspection(t['url'],{},proxy,transport.get('verify_tls',True))
+                evpath=ASSESS/aid/'evidence'/'raw'/f'{uid("GQL")}.json';evpath.write_text(json.dumps(result.model_dump(),indent=2,default=str));eid=uid('EV')
+                with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,'graphql-introspection',f"GraphQL introspection: {result.status}",str(evpath),sha256(evpath),now()))
+                emit(aid,'evidence.created','GraphQL introspection evidence captured',{'evidence_id':eid,'facts':result.facts})
+                hid=uid('HYP'); schema=bool(result.facts.get('schema_returned')); status='needs_work' if schema else 'no_effect'; reason='Schema returned; context and validation gates required.' if schema else 'No schema returned for tested request.'
+                with conn() as c:c.execute('INSERT INTO hypotheses VALUES(?,?,?,?,?,?,?,?)',(hid,aid,'GRAPHQL_INTROSPECTION','Unauthenticated callers can enumerate the GraphQL schema',status,reason,now(),now()))
+        except Exception as e:emit(aid,'error','Agent step failed',{'target_id':t['id'],'error':str(e)})
+    with conn() as c:c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('complete','COVERAGE_REVIEW',now(),rid));c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('complete',now(),aid))
+    emit(aid,'run.state','Assessment loop complete',{'run_id':rid})
+
+@app.post('/api/assessments/{aid}/agent-run')
+async def agent_run(aid:str):
+    rid=uid('RUN');t=now()
+    with conn() as c:
+        if not c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone():raise HTTPException(400,'no active targets')
+        c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PENTEST_LOOP','Autonomous Qwen assessment',t,t))
+        gs=GraphState(assessment_id=aid,run_id=rid,phase='PLAN');c.execute('INSERT OR REPLACE INTO graph_states VALUES(?,?,?,?)',(rid,aid,gs.to_json(),now()))
+    asyncio.create_task(agent_loop(aid,rid));return {'data':{'run_id':rid,'status':'running'}}
+
+@app.post('/api/assessments/{aid}/deep-passive-analysis')
+async def deep_passive(aid:str):
+    with conn() as c:arts=[dict(x) for x in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]
+    if not arts:raise HTTPException(400,'no artifacts')
+    for ar in arts:
+        src=Path(ar['path']); ws=ASSESS/aid/'workspace'/ar['id']; ev=ASSESS/aid/'evidence'/'raw'/ar['id'];results=await asyncio.to_thread(analyze_artifact,src,ws,ev)
+        for name,res in results.items():
+            out=ev/f'{name}_result.json';out.parent.mkdir(parents=True,exist_ok=True);out.write_text(json.dumps(res.model_dump(),indent=2));eid=uid('EV')
+            with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,name,f'{name}: {res.status}',str(out),sha256(out),now()))
+            emit(aid,'evidence.created',f'{name} completed',{'evidence_id':eid,'facts':res.facts,'limitations':res.limitations})
+        sp=ev/'strings.json'
+        if sp.exists():
+            try:
+                from urllib.parse import urlparse
+                obj=json.loads(sp.read_text())
+                with conn() as c:
+                    existing={x[0] for x in c.execute('SELECT url FROM targets WHERE assessment_id=?',(aid,))}
+                    for u in obj.get('urls',[]):
+                        if u in existing:continue
+                        z=urlparse(u);c.execute('INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source) VALUES(?,?,?,?,?,?,?)',(uid('TGT'),aid,u,z.hostname or '',z.path or '/','graphql' if 'graphql' in u.lower() else 'http',ar['id']))
+            except:pass
+    with conn() as c:c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid))
+    return {'data':{'completed':True}}
+
+@app.get('/api/assessments/{aid}/coverage')
+def get_coverage(aid:str):
+    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM coverage WHERE assessment_id=?',(aid,))]}
+
+@app.post('/api/assessments/{aid}/reports')
+def create_report(aid:str):
+    with conn() as c:
+        a=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone();finds=[dict(x) for x in c.execute("SELECT * FROM findings WHERE assessment_id=? AND status='validated'",(aid,))];cov=[dict(x) for x in c.execute('SELECT * FROM coverage WHERE assessment_id=?',(aid,))]
+    if not a:raise HTTPException(404,'assessment not found')
+    path=ASSESS/aid/'reports';path.mkdir(exist_ok=True);pdf=path/f"{a['name'].replace(' ','_')}_report.pdf";build_pdf(pdf,dict(a),finds,cov,['Report is limited to the tested artifacts, targets, roles and runtime states.'])
+    rid=uid('RPT');
+    with conn() as c:c.execute('INSERT INTO reports VALUES(?,?,?,?,?,?)',(rid,aid,'pdf',str(pdf),sha256(pdf),now()))
+    return FileResponse(pdf,media_type='application/pdf',filename=pdf.name)
+
+@app.get('/api/assessments/{aid}/reports')
+def list_reports(aid:str):
+    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM reports WHERE assessment_id=?',(aid,))]}
+
+
+
+# --- v0.3 validation, tool catalog, coverage and richer run controls ---
+from backend.app.tool_registry import ToolDefinition, register, catalog
+from backend.app.validation import evaluate_hypothesis
+from backend.app.engine import safe_extract_zip, parse_plists, extract_strings, macho_analyze
+from backend.app.apple_tools import mac_pkg_expand, mac_dmg_inventory, device_ssh_profile
+register(ToolDefinition('safe_extract','1.0','Safely extract ZIP/IPA archives'),safe_extract_zip)
+register(ToolDefinition('plist_parse','1.0','Parse plist inventory'),parse_plists)
+register(ToolDefinition('strings_extract','1.0','Extract endpoints and security candidates'),extract_strings)
+register(ToolDefinition('macho_analyze','1.0','Analyze Mach-O files'),macho_analyze)
+register(ToolDefinition('graphql_introspection','1.0','Run GraphQL introspection',True,True),graphql_introspection)
+register(ToolDefinition('mac_pkg_expand','1.0','Expand macOS package'),mac_pkg_expand)
+register(ToolDefinition('mac_dmg_inventory','1.0','Mount and inventory DMG'),mac_dmg_inventory)
+register(ToolDefinition('ios_ssh_profile','1.0','Discover jailbroken iOS SSH profile',False,False,'device_mobile'),device_ssh_profile)
+
+@app.get('/api/tools')
+def tool_catalog(): return {'data':catalog()}
+
+@app.post('/api/runs/{rid}/pause')
+def pause_run(rid:str):
+    with conn() as c:
+        r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
+        if not r:raise HTTPException(404,'run not found')
+        c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('paused',now(),rid))
+    emit(r['assessment_id'],'run.state','Run paused',{'run_id':rid});return {'data':{'id':rid,'status':'paused'}}
+
+@app.post('/api/runs/{rid}/resume')
+def resume_run(rid:str):
+    with conn() as c:
+        r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
+        if not r:raise HTTPException(404,'run not found')
+        c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('running',now(),rid))
+    emit(r['assessment_id'],'run.state','Run resumed',{'run_id':rid});return {'data':{'id':rid,'status':'running'}}
+
+@app.post('/api/runs/{rid}/cancel')
+def cancel_run(rid:str):
+    with conn() as c:
+        r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
+        if not r:raise HTTPException(404,'run not found')
+        c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('cancelled',now(),rid))
+    emit(r['assessment_id'],'run.state','Run cancelled',{'run_id':rid});return {'data':{'id':rid,'status':'cancelled'}}
+
+@app.post('/api/assessments/{aid}/validate-hypotheses')
+def validate_all(aid:str):
+    with conn() as c:
+        hs=[dict(x) for x in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,))]
+        scoped=bool(c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone())
+        ev=[dict(x) for x in c.execute('SELECT * FROM evidence WHERE assessment_id=?',(aid,))]
+        result=[]
+        for h in hs:
+            status,gates=evaluate_hypothesis({'facts':{}},ev,scoped)
+            c.execute('UPDATE hypotheses SET status=?,reason=?,updated_at=? WHERE id=?',(status,'; '.join(f'{g.gate}:{g.reason}' for g in gates),now(),h['id']))
+            result.append({'id':h['id'],'status':status,'gates':[g.__dict__ for g in gates]})
+    return {'data':result}
+
+
+from backend.app.hermes import detect_hbc,find_hbcdump,hbc_strings
+from backend.app.device import locate_ios_containers,filesystem_snapshot,compare_manifests
+from backend.app.macos import persistence_graph,permission_inventory
+register(ToolDefinition('hermes_detect','1.0','Detect Hermes/HBC bundle'),detect_hbc)
+register(ToolDefinition('hermes_find_toolchain','1.0','Find cached hbcdump toolchain'),find_hbcdump)
+register(ToolDefinition('ios_locate_containers','1.0','Locate iOS containers',False,False,'device_mobile'),locate_ios_containers)
+register(ToolDefinition('ios_filesystem_snapshot','1.0','Capture iOS filesystem manifest',False,False,'device_mobile'),filesystem_snapshot)
+register(ToolDefinition('snapshot_compare','1.0','Compare state manifests'),compare_manifests)
+register(ToolDefinition('mac_persistence_graph','1.0','Analyze macOS persistence graph'),persistence_graph)
+register(ToolDefinition('mac_permission_inventory','1.0','Inventory writable macOS paths'),permission_inventory)
+
+
+from backend.app.keychain import inspect_snapshot
+from backend.app.coverage import seed_coverage
+register(ToolDefinition('keychain_inspect_snapshot','1.0','Inspect copied Keychain DB/WAL/SHM metadata'),inspect_snapshot)
+
+@app.post('/api/assessments/{aid}/coverage/seed')
+def coverage_seed(aid:str):
+    with conn() as c: seed_coverage(c,aid)
+    return get_coverage(aid)
+
+@app.get('/api/assessments/{aid}/audit')
+def audit(aid:str):
+    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM events WHERE assessment_id=? ORDER BY seq DESC LIMIT 2000',(aid,))]}
+
+@app.delete('/api/assessments/{aid}')
+def delete_assessment(aid:str):
+    with conn() as c:
+        if c.execute("SELECT 1 FROM runs WHERE assessment_id=? AND status='running'",(aid,)).fetchone():raise HTTPException(409,'cannot delete an active assessment')
+        for t in ['reports','coverage','findings','hypotheses','evidence','runs','targets','artifacts','events']:
+            try:c.execute(f'DELETE FROM {t} WHERE assessment_id=?',(aid,))
+            except sqlite3.OperationalError:pass
+        c.execute('DELETE FROM assessments WHERE id=?',(aid,))
+    shutil.rmtree(ASSESS/aid,ignore_errors=True);return {'data':{'deleted':True}}
+
+
+from backend.app.graph_runtime import GraphState,next_phase
+from backend.app.request_templates import parse_raw_http
+from backend.app.secrets import VAULT
+from backend.app.budgets import Budget,Usage,check
+
+with conn() as c:
+    for sql in [
+      "CREATE TABLE IF NOT EXISTS graph_states(run_id TEXT PRIMARY KEY,assessment_id TEXT,state_json TEXT,updated_at TEXT)",
+      "CREATE TABLE IF NOT EXISTS request_templates(id TEXT PRIMARY KEY,assessment_id TEXT,method TEXT,url TEXT,headers TEXT,body TEXT,secret_handles TEXT,created_at TEXT)"]:
+        c.execute(sql)
+
+class RawRequestImport(BaseModel):
+    raw_request:str
+    scheme:Literal['http','https']='https'
+
+@app.post('/api/assessments/{aid}/request-templates/import')
+def import_request(aid:str,x:RawRequestImport):
+    t=parse_raw_http(x.raw_request,x.scheme);tid=uid('REQ')
+    with conn() as c:c.execute('INSERT INTO request_templates VALUES(?,?,?,?,?,?,?,?)',(tid,aid,t.method,t.url,json.dumps(t.headers),t.body,json.dumps(t.secret_handles),now()))
+    emit(aid,'request.imported','HTTP request template imported',{'request_template_id':tid,'url':t.url,'secret_handle_count':len(t.secret_handles)})
+    return {'data':{'id':tid,**t.model_dump()}}
+
+@app.get('/api/assessments/{aid}/request-templates')
+def request_templates(aid:str):
+    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM request_templates WHERE assessment_id=?',(aid,))]}
+
+@app.get('/api/runs/{rid}/graph-state')
+def graph_state(rid:str):
+    with conn() as c:r=c.execute('SELECT * FROM graph_states WHERE run_id=?',(rid,)).fetchone()
+    if not r:raise HTTPException(404,'graph state not found')
+    return {'data':json.loads(r['state_json'])}
+
+@app.post('/api/runs/{rid}/graph-transition/{event}')
+def graph_transition(rid:str,event:str):
+    with conn() as c:r=c.execute('SELECT * FROM graph_states WHERE run_id=?',(rid,)).fetchone()
+    if not r:raise HTTPException(404,'graph state not found')
+    try:s=next_phase(GraphState.from_json(r['state_json']),event)
+    except ValueError as e:raise HTTPException(409,str(e))
+    with conn() as c:c.execute('UPDATE graph_states SET state_json=?,updated_at=? WHERE run_id=?',(s.to_json(),now(),rid))
+    emit(s.assessment_id,'run.state',f'Graph transitioned to {s.phase}',{'run_id':rid,'phase':s.phase,'event':event})
+    return {'data':json.loads(s.to_json())}
+
+@app.get('/api/assessments/{aid}/budgets')
+def assessment_budgets(aid:str):
+    return {'data':{'limits':Budget().__dict__,'usage':Usage().__dict__,'exhausted':check(Budget(),Usage())}}
+
+
+from backend.app.api_testing import parameter_probe,graphql_operations,PAYLOADS
+register(ToolDefinition('http_parameter_probe','1.0','Run bounded parameter payload probes',True,True,side_effect_class='read_only'),parameter_probe)
+register(ToolDefinition('graphql_operation_catalog','1.0','Catalog GraphQL operations from schema'),graphql_operations)
+
+class ParameterProbeRequest(BaseModel):
+    target_id:str
+    method:str='POST'
+    headers:dict[str,str]={}
+    body:dict[str,Any]
+    parameter:str
+    payload_class:Literal['sqli','nosqli','ssti','traversal','ssrf','cmdi']
+
+@app.post('/api/assessments/{aid}/parameter-probe')
+async def run_parameter_probe(aid:str,x:ParameterProbeRequest):
+    with conn() as c:
+        t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone();a=c.execute('SELECT transport FROM assessments WHERE id=?',(aid,)).fetchone()
+    if not t:raise HTTPException(403,'target not confirmed active')
+    tr=json.loads(a['transport'] or '{}');proxy=tr.get('proxy_url') if tr.get('mode')=='burp' else None
+    result=await parameter_probe(x.method,t['url'],x.headers,x.body,x.parameter,PAYLOADS[x.payload_class],proxy,tr.get('verify_tls',True))
+    path=ASSESS/aid/'evidence'/'raw'/f'{uid("PROBE")}.json';path.write_text(json.dumps(result.model_dump(),indent=2,default=str));eid=uid('EV')
+    with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'probe-{x.payload_class}',f'{x.payload_class} probe on {x.parameter}: {len(result.facts.get("interesting",[]))} interesting',str(path),sha256(path),now()))
+    emit(aid,'evidence.created',f'{x.payload_class} probe complete',{'evidence_id':eid,'interesting':len(result.facts.get('interesting',[]))})
+    return {'data':{'evidence_id':eid,**result.model_dump()}}
+
+
+from backend.app.findings import correlate_hypotheses,severity_for
+from backend.app.curl_export import to_curl
+from backend.app.hypothesis_rules import classify_observation
+from backend.app.snapshots import snapshot_tree,diff_snapshots
+register(ToolDefinition('snapshot_tree','1.0','Capture local filesystem snapshot'),snapshot_tree)
+register(ToolDefinition('snapshot_diff','1.0','Compare local filesystem snapshots'),diff_snapshots)
+
+class CurlExportRequest(BaseModel):
+    method:str
+    url:str
+    headers:dict[str,str]={}
+    body:str|None=None
+
+@app.post('/api/assessments/{aid}/curl-export')
+def curl_export(aid:str,x:CurlExportRequest):
+    return {'data':{'curl':to_curl(x.method,x.url,x.headers,x.body,True)}}
+
+@app.post('/api/assessments/{aid}/correlate-findings')
+def correlate_findings_endpoint(aid:str):
+    with conn() as c:
+        hs=[]
+        for r in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,)):
+            h=dict(r);h['evidence_ids']=[];hs.append(h)
+        findings=correlate_hypotheses(hs)
+        for f in findings:
+            c.execute('INSERT OR REPLACE INTO findings VALUES(?,?,?,?,?,?,?,?)',(f['id'],aid,f['title'],f['severity'],'validated',f['description'],json.dumps(f['evidence_ids']),now()))
+    return {'data':findings}
+
+class ObservationClassifyRequest(BaseModel):
+    type:str
+    value:Any
+    source:str|None=None
+    claim:str|None=None
+
+@app.post('/api/observations/classify')
+def observation_classify(x:ObservationClassifyRequest):return {'data':classify_observation(x.model_dump())}
+
+
+from backend.app.importers import import_har,import_postman,import_openapi
+from backend.app.archive import export_assessment
+from backend.app.tls_cors import cors_check,tls_certificate
+from backend.app.reporting_v2 import build_full_report
+register(ToolDefinition('import_har','1.0','Import HAR request inventory'),import_har)
+register(ToolDefinition('import_postman','1.0','Import Postman collection'),import_postman)
+register(ToolDefinition('import_openapi','1.0','Import OpenAPI schema'),import_openapi)
+register(ToolDefinition('cors_check','1.0','Run CORS preflight check',True,True),cors_check)
+register(ToolDefinition('tls_certificate','1.0','Inspect TLS certificate',True,True),tls_certificate)
+
+@app.post('/api/assessments/{aid}/imports/{kind}')
+def structured_import(aid:str,kind:str,artifact_id:str):
+    with conn() as c:a=c.execute('SELECT * FROM artifacts WHERE id=? AND assessment_id=?',(artifact_id,aid)).fetchone()
+    if not a:raise HTTPException(404,'artifact not found')
+    fn={'har':import_har,'postman':import_postman,'openapi':import_openapi}.get(kind)
+    if not fn:raise HTTPException(400,'unknown import kind')
+    r=fn(Path(a['path']));path=ASSESS/aid/'evidence'/'raw'/f'import_{kind}_{artifact_id}.json';path.write_text(json.dumps(r.model_dump(),indent=2,default=str));eid=uid('EV')
+    with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'import-{kind}',f'{kind} import: {r.status}',str(path),sha256(path),now()))
+    return {'data':{'evidence_id':eid,**r.model_dump()}}
+
+@app.post('/api/assessments/{aid}/export')
+def archive_export(aid:str,include_raw:bool=False):
+    path=ASSESS/aid/'reports';path.mkdir(exist_ok=True);out=path/f'{aid}_assessment.zip';r=export_assessment(DATA,aid,out,include_raw)
+    if r.status!='ok':raise HTTPException(400,r.limitations)
+    return FileResponse(out,media_type='application/zip',filename=out.name)
+
+@app.post('/api/assessments/{aid}/full-report')
+def full_report(aid:str):
+    with conn() as c:
+        a=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone();f=[dict(x) for x in c.execute("SELECT * FROM findings WHERE assessment_id=? AND status='validated'",(aid,))];cov=[dict(x) for x in c.execute('SELECT * FROM coverage WHERE assessment_id=?',(aid,))];hs=[dict(x) for x in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,))]
+    if not a:raise HTTPException(404,'assessment not found')
+    d=ASSESS/aid/'reports';d.mkdir(exist_ok=True);out=d/f"{a['name'].replace(' ','_')}_full_report.pdf";build_full_report(out,dict(a),f,cov,hs,['Results are limited to tested scope and states.','Environment-dependent Apple/device tests may remain blocked.'])
+    return FileResponse(out,media_type='application/pdf',filename=out.name)
+
+class TargetCheckRequest(BaseModel): target_id:str
+@app.post('/api/assessments/{aid}/cors-check')
+async def target_cors(aid:str,x:TargetCheckRequest):
+    with conn() as c:t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone();a=c.execute('SELECT transport FROM assessments WHERE id=?',(aid,)).fetchone()
+    if not t:raise HTTPException(403,'target not active')
+    tr=json.loads(a['transport'] or '{}');r=await cors_check(t['url'],tr.get('proxy_url') if tr.get('mode')=='burp' else None,tr.get('verify_tls',True));return {'data':r.model_dump()}
+@app.post('/api/assessments/{aid}/tls-check')
+def target_tls(aid:str,x:TargetCheckRequest):
+    with conn() as c:t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone()
+    if not t:raise HTTPException(403,'target not active')
+    return {'data':tls_certificate(t['url']).model_dump()}
+
+
+from backend.app.ios_runtime import keychain_copy_commands,validate_keychain_set
+from backend.app.hermes_cache import register_toolchain as hermes_register_toolchain,resolve as hermes_resolve
+from backend.app.agent_runtime import AgentRuntime
+
+class HermesRegisterRequest(BaseModel):
+    hbc_version:int
+    hbcdump_path:str
+    source_ref:str
+@app.post('/api/toolchains/hermes/register')
+def hermes_register(x:HermesRegisterRequest):
+    cache=DATA/'toolchains'/'hermes';cache.mkdir(parents=True,exist_ok=True);r=hermes_register_toolchain(cache,x.hbc_version,Path(x.hbcdump_path),x.source_ref)
+    if r.status!='ok':raise HTTPException(400,r.limitations)
+    return {'data':r.model_dump()}
+@app.get('/api/toolchains/hermes/{version}')
+def hermes_get(version:int):return {'data':hermes_resolve(DATA/'toolchains'/'hermes',version).model_dump()}
+
+@app.get('/api/ios/keychain-copy-commands')
+def ios_keychain_copy_commands(destination:str='/var/mobile/kc-snapshot'):
+    return {'data':{'commands':keychain_copy_commands(destination),'note':'Run as root on the authorized test iPhone, then SCP all DB/WAL/SHM files together.'}}
+
+class AgentSmokeRequest(BaseModel): context:dict[str,Any]={}
+@app.post('/api/assessments/{aid}/agent-smoke')
+async def agent_smoke(aid:str,x:AgentSmokeRequest):
+    with conn() as c:a=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
+    if not a:raise HTTPException(404,'assessment not found')
+    rt=AgentRuntime(a['model'],os.getenv('OLLAMA_URL','http://127.0.0.1:11434'));return {'data':await rt.next(x.context)}
+
+
+from backend.app.recovery import recover_interrupted
+from backend.app.checkpoints import ios_login_checkpoint,mac_install_checkpoint
+from backend.app.provider_checks import google_maps_geocode_key,firebase_auth_config
+register(ToolDefinition('google_maps_key_check','1.0','Validate tested Google Maps API key behavior',True,True),google_maps_geocode_key)
+register(ToolDefinition('firebase_auth_config_check','1.0','Validate tested Firebase Identity Toolkit configuration',True,True),firebase_auth_config)
+
+class RecoveryRequest(BaseModel):
+    side_effect_class:Literal['read_only','idempotent_mutation','non_idempotent_mutation','external_effect']
+    idempotency_confirmed:bool=False
+@app.post('/api/recovery/decision')
+def recovery_decision(x:RecoveryRequest):return {'data':recover_interrupted(x.side_effect_class,x.idempotency_confirmed).__dict__}
+
+class CheckpointRequest(BaseModel):
+    kind:Literal['ios_login','mac_install']
+    display_name:str
+@app.post('/api/assessments/{aid}/checkpoints')
+def create_checkpoint(aid:str,x:CheckpointRequest):
+    cp=ios_login_checkpoint(x.display_name) if x.kind=='ios_login' else mac_install_checkpoint(x.display_name)
+    emit(aid,'checkpoint.required',cp['title'],cp);return {'data':cp}
+
+
+from backend.app.package_analysis import installer_script_scan,launch_plist_graph
+from backend.app.privacy import privacy_manifest,usage_descriptions
+from backend.app.update_analysis import detect_updaters
+register(ToolDefinition('mac_installer_script_scan','1.0','Analyze installer scripts'),installer_script_scan)
+register(ToolDefinition('mac_launch_plist_graph','1.0','Build launch persistence graph'),launch_plist_graph)
+register(ToolDefinition('privacy_manifest','1.0','Parse Apple privacy manifest'),privacy_manifest)
+register(ToolDefinition('usage_descriptions','1.0','Map usage descriptions'),usage_descriptions)
+register(ToolDefinition('mac_update_detect','1.0','Detect updater mechanisms'),detect_updaters)
+
+
+from backend.app.state_machine import validate_state
+from backend.app.local_checks import scan_text_storage,sqlite_inventory
+from backend.app.tool_executor import invoke as invoke_registered_tool,ExecutionError
+register(ToolDefinition('storage_candidate_scan','1.0','Find local sensitive-storage candidates'),scan_text_storage)
+register(ToolDefinition('sqlite_inventory','1.0','Inventory application SQLite databases'),sqlite_inventory)
+
+class ToolInvokeRequest(BaseModel):
+    arguments:dict[str,Any]={}
+    target_id:str|None=None
+@app.post('/api/assessments/{aid}/tools/{tool_name}/invoke')
+async def invoke_tool(aid:str,tool_name:str,x:ToolInvokeRequest):
+    allowed=True
+    if x.target_id:
+        with conn() as c:allowed=bool(c.execute("SELECT 1 FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone())
+    try:r=await invoke_registered_tool(tool_name,x.arguments,allowed)
+    except (ExecutionError,KeyError,TypeError) as e:raise HTTPException(400,str(e))
+    path=ASSESS/aid/'evidence'/'raw'/f'{uid("TOOL")}.json';path.write_text(json.dumps(r,indent=2,default=str));eid=uid('EV')
+    with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'tool-{tool_name}',f'{tool_name} execution',str(path),sha256(path),now()))
+    emit(aid,'tool.completed',f'{tool_name} completed',{'evidence_id':eid,'fingerprint':r['fingerprint']});return {'data':{'evidence_id':eid,**r}}
+
+class StateRequest(BaseModel): platform:Literal['ios','macos']; state:str
+@app.post('/api/assessments/{aid}/runtime-state')
+def runtime_state(aid:str,x:StateRequest):
+    try:s=validate_state(x.platform,x.state)
+    except ValueError as e:raise HTTPException(400,str(e))
+    emit(aid,'runtime.state',f"Runtime state {x.state}: {s['description']}",s);return {'data':s}
+
+app.mount('/',StaticFiles(directory=str(ROOT/'frontend'),html=True),name='frontend')
