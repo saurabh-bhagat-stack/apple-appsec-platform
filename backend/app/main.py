@@ -624,26 +624,22 @@ def runtime_state(aid:str,x:StateRequest):
     emit(aid,'runtime.state',f"Runtime state {x.state}: {s['description']}",s);return {'data':s}
 
 # --- autonomous multi-phase agent loop (budgeted, hypothesis-driven, scope-enforced) ---
-NETWORK_TOOLS={'graphql_introspection','http_parameter_probe','cors_check','tls_certificate','google_maps_key_check','firebase_auth_config_check'}
+from backend.app import tool_schemas
 
 def resolve_args(d,target,transport):
-    """Merge the model's typed_arguments with server-owned connection params.
-    The server (not the model) sets the destination so a target host can never be escaped,
-    and SECRET-* handles are swapped for their values from the in-memory vault at call time."""
+    """Build the tool's kwargs from the model's typed_arguments.
+    SECRET-* handles are swapped for their vault values first. For network tools the
+    per-tool schema validates the model's args and then injects server-owned connection
+    params (url/proxy/verify), so the model can never escape the confirmed target host
+    or pass a kwarg the tool does not accept."""
     args=dict(d.typed_arguments or {})
-    name=d.tool_name or ''
-    if name in NETWORK_TOOLS:
-        args['url']=target['url']                                   # server owns the destination host
-        if name!='tls_certificate':
-            args.setdefault('headers',{})
-            args['proxy']=transport.get('proxy_url') if transport.get('mode')=='burp' else None
-            args['verify']=transport.get('verify_tls',True)
-        if 'payload_class' in args and 'payloads' not in args:
-            args['payloads']=PAYLOADS.get(args.pop('payload_class'),[])
     for k,v in list(args.items()):
         if isinstance(v,str) and v.startswith('SECRET-'):
             try:args[k]=VAULT.get(v)
             except KeyError:pass
+    name=d.tool_name or ''
+    if tool_schemas.is_network_tool(name):
+        return tool_schemas.build_network_args(name,args,target,transport)
     return args
 
 def assemble_context(c,a,target,state,usage,profile):

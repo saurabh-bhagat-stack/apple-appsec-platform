@@ -1,4 +1,6 @@
 # Changelog
+## 0.15.0
+- Added per-tool network argument schemas (`tool_schemas.py`): the loop validates the model's `typed_arguments` against each network tool's real signature before dispatch and injects server-owned connection params, replacing the generic merge that passed kwargs some tools don't accept (`cors_check` has no `headers`; the provider key checks take `key`/`proxy` only). Missing/invalid args now raise a clear `ToolArgError` instead of a `TypeError`.
 ## 0.14.0
 - Wired the autonomous agent loop into the real multi-phase cycle: budgeted, hypothesis-driven, scope-enforced, driven by `AgentRuntime` with per-decision tool dispatch through the registered-tool executor.
 - Added `capabilities.py` (capability-profile side-effect gating) and persisted `capability_profile` on the assessment at scope confirmation.
