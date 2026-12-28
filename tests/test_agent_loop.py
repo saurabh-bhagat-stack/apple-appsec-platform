@@ -1,0 +1,110 @@
+import os, tempfile, asyncio
+os.environ['APPLE_APPSEC_DATA'] = tempfile.mkdtemp()
+from fastapi.testclient import TestClient
+from backend.app.main import app, agent_loop_core, conn, uid, now
+from backend.app.budgets import Usage, Budget
+from backend.app.tool_registry import register, ToolDefinition, TOOLS
+from backend.app.engine import ToolResult
+from backend.app import capabilities
+
+c = TestClient(app)
+
+
+def _register_dummy():
+    def dummy(**kw):
+        return ToolResult(status='ok', facts={'probed': True})
+    register(ToolDefinition('dummy_probe', '1.0', 'offline test probe', network=False,
+                            scope_required=False, side_effect_class='read_only'), dummy)
+
+
+class StubRuntime:
+    """Stands in for AgentRuntime: returns scripted decisions, no Ollama."""
+    def __init__(self, script):
+        self.script = list(script)
+        self.usage = Usage()
+        self.budget = Budget()
+
+    async def next(self, context):
+        if self.script:
+            return {'status': 'decision', 'decision': self.script.pop(0)}
+        return {'status': 'no_progress', 'reason': 'script exhausted'}
+
+
+def _new_assessment_with_active_target(kind='http', url='https://uat.example.test/api'):
+    aid = c.post('/api/assessments', json={'name': 'Loop', 'environment': 'uat',
+                 'model_name': 'qwen3-14b:40k', 'transport': {'mode': 'direct'}}).json()['data']['id']
+    tid, rid = uid('TGT'), uid('RUN')
+    with conn() as cx:
+        cx.execute("INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source,decision) "
+                   "VALUES(?,?,?,?,?,?,?, 'active')",
+                   (tid, aid, url, 'uat.example.test', '/api', kind, 'test'))
+        cx.execute("UPDATE assessments SET capability_profile='internal_disposable_uat' WHERE id=?", (aid,))
+        cx.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',
+                   (rid, aid, 'running', 'PENTEST_LOOP', 'test', now(), now()))
+    return aid, tid, rid
+
+
+def test_capability_profile_gates_tools():
+    _register_dummy()
+    assert capabilities.tool_permitted('dummy_probe', 'http', 'internal_disposable_uat')
+    # read-only profile excludes idempotent-mutation tools but keeps read-only ones
+    assert capabilities.tool_permitted('dummy_probe', 'http', 'read_only_prod')
+
+
+def test_agent_loop_end_to_end():
+    _register_dummy()
+    aid, tid, rid = _new_assessment_with_active_target()
+    script = [
+        {'objective': 'baseline probe', 'evidence_interpretation': 'establish baseline',
+         'action': 'run_tool', 'tool_name': 'dummy_probe', 'typed_arguments': {},
+         'side_effect_class': 'read_only', 'concise_reason': 'run probe'},
+        {'objective': 'unauth read', 'evidence_interpretation': 'probe shows cross-user read',
+         'action': 'update_hypothesis',
+         'typed_arguments': {'class': 'BROKEN_AUTH', 'claim': 'Unauthenticated caller reads records',
+                             'facts': {'reproduction': 'documented steps', 'confirmed_impact': 'cross-user read',
+                                       'realistic_attacker_path': 'network attacker', 'client_reproducible': 'yes',
+                                       'impact': {'cross_user_data': True}}},
+         'side_effect_class': 'read_only', 'concise_reason': 'record validated hypothesis'},
+        {'objective': 'done', 'evidence_interpretation': 'coverage reached', 'action': 'finish_phase',
+         'side_effect_class': 'read_only', 'concise_reason': 'finish'},
+    ]
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime(script)))
+
+    ev = c.get(f'/api/assessments/{aid}/evidence').json()['data']
+    assert any(e['kind'] == 'tool-dummy_probe' for e in ev), 'tool evidence recorded'
+    hyp = c.get(f'/api/assessments/{aid}/hypotheses').json()['data']
+    assert any(h['status'] == 'validated' for h in hyp), 'hypothesis passed the 6 gates'
+    finds = c.get(f'/api/assessments/{aid}/findings').json()['data']
+    assert len(finds) >= 1 and finds[0]['status'] == 'validated', 'validated hypothesis correlated to a finding'
+    runs = c.get(f'/api/assessments/{aid}/runs').json()['data']
+    assert any(r['status'] == 'complete' and r['phase'] == 'COMPLETE' for r in runs)
+
+
+def test_disallowed_side_effect_forces_checkpoint():
+    _register_dummy()
+    aid, tid, rid = _new_assessment_with_active_target()
+    # external_effect is outside internal_disposable_uat's allow-set -> must pause for a human
+    script = [
+        {'objective': 'destructive', 'evidence_interpretation': 'x', 'action': 'run_tool',
+         'tool_name': 'dummy_probe', 'typed_arguments': {}, 'side_effect_class': 'external_effect',
+         'concise_reason': 'attempt external effect'},
+    ]
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime(script)))
+    runs = c.get(f'/api/assessments/{aid}/runs').json()['data']
+    assert any(r['status'] == 'paused' for r in runs), 'run paused awaiting human checkpoint'
+    # no tool evidence should have been captured
+    ev = c.get(f'/api/assessments/{aid}/evidence').json()['data']
+    assert not any(e['kind'] == 'tool-dummy_probe' for e in ev)
+
+
+def test_host_escape_is_blocked_by_server_owned_url():
+    from backend.app.main import resolve_args
+    from backend.app.engine import PentesterDecision
+    register(ToolDefinition('cors_check', '1.0', 'net', network=True, scope_required=True,
+                            side_effect_class='read_only'), lambda **k: None) if 'cors_check' not in TOOLS else None
+    d = PentesterDecision(objective='x', evidence_interpretation='y', action='run_tool',
+                          tool_name='cors_check', typed_arguments={'url': 'https://evil.example/'},
+                          concise_reason='z')
+    target = {'id': 'T', 'url': 'https://uat.example.test/api', 'host': 'uat.example.test', 'kind': 'http'}
+    args = resolve_args(d, target, {'mode': 'direct'})
+    assert args['url'] == 'https://uat.example.test/api', 'server overrides model-supplied url'

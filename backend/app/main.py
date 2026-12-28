@@ -8,6 +8,8 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Header
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, HttpUrl
+from backend.app import capabilities
+from backend.app.redaction import redact_text
 
 ROOT=Path(__file__).resolve().parents[2]
 DATA=Path(os.getenv('APPLE_APPSEC_DATA', Path.home()/"Library/Application Support/AppleAppSec"))
@@ -30,6 +32,14 @@ def init_db():
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,assessment_id TEXT,type TEXT,summary TEXT,payload TEXT,created_at TEXT);
         ''')
 init_db()
+
+def _ensure_col(c,table,col,decl):
+    if col not in [r[1] for r in c.execute(f'PRAGMA table_info({table})')]:
+        c.execute(f'ALTER TABLE {table} ADD COLUMN {col} {decl}')
+with conn() as c:
+    _ensure_col(c,'assessments','capability_profile',"TEXT DEFAULT 'internal_disposable_uat'")
+    for _col in ('facts','evidence_ids','target_id','severity','title'):
+        _ensure_col(c,'hypotheses',_col,'TEXT')
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def uid(prefix): return f"{prefix}-{uuid.uuid4()}"
@@ -78,7 +88,7 @@ def models():
 @app.post('/api/assessments')
 def create_assessment(x:AssessmentCreate):
     aid=uid('ASM'); t=now(); transport=json.dumps(x.transport)
-    with conn() as c:c.execute('INSERT INTO assessments VALUES(?,?,?,?,?,?,?,?,0)',(aid,x.name,x.environment,'draft',x.model_name,transport,t,t))
+    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,transport,created_at,updated_at,scope_version) VALUES(?,?,?,?,?,?,?,?,0)',(aid,x.name,x.environment,'draft',x.model_name,transport,t,t))
     (ASSESS/aid/'inputs').mkdir(parents=True); (ASSESS/aid/'evidence'/'raw').mkdir(parents=True); (ASSESS/aid/'evidence'/'redacted').mkdir(parents=True); (ASSESS/aid/'workspace').mkdir(parents=True)
     emit(aid,'assessment.created','Assessment created')
     return {'data':rowdict(conn().execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone())}
@@ -151,7 +161,7 @@ def list_targets(aid:str):
 def confirm_scope(aid:str,x:ScopeConfirm):
     with conn() as c:
         for d in x.targets:c.execute('UPDATE targets SET decision=? WHERE id=? AND assessment_id=?',(d.decision,d.target_id,aid))
-        c.execute('UPDATE assessments SET scope_version=scope_version+1,status=?,updated_at=? WHERE id=?',('ready',now(),aid))
+        c.execute('UPDATE assessments SET scope_version=scope_version+1,status=?,capability_profile=?,updated_at=? WHERE id=?',('ready',x.capability_profile,now(),aid))
     emit(aid,'scope.confirmed','Assessment scope confirmed',{'profile':x.capability_profile})
     return {'data':{'confirmed':True}}
 
@@ -223,31 +233,6 @@ with conn() as c:
       "CREATE TABLE IF NOT EXISTS coverage(id TEXT PRIMARY KEY,assessment_id TEXT,control TEXT,status TEXT,evidence_ids TEXT,limitations TEXT)",
       "CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY,assessment_id TEXT,format TEXT,path TEXT,sha256 TEXT,created_at TEXT)"]:
         c.execute(sql)
-
-async def agent_loop(aid,rid):
-    with conn() as c:
-        a=dict(c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()); targets=[dict(x) for x in c.execute("SELECT * FROM targets WHERE assessment_id=? AND decision='active'",(aid,))]
-    model=OllamaPentester(model=a['model'])
-    emit(aid,'qwen.decision','Qwen pentester loop started',{'run_id':rid})
-    for idx,t in enumerate(targets[:50]):
-        context={'application_profile':{'environment':a['environment']},'confirmed_target':t,'coverage_gaps':['baseline','graphql_introspection' if t['kind']=='graphql' else 'http_baseline'],'allowed_tools':['graphql_introspection'] if t['kind']=='graphql' else [],'previous_attempts':[]}
-        try:
-            if t['kind']=='graphql':
-                decision=await model.decide(context)
-            else:
-                decision=PentesterDecision(objective='Establish target baseline',evidence_interpretation='Target is confirmed but no request evidence exists.',action='finish_phase',concise_reason='No specialized safe tool is registered for this target type.')
-            emit(aid,'qwen.decision',decision.concise_reason,decision.model_dump())
-            if decision.action=='run_tool' and decision.tool_name=='graphql_introspection' or (t['kind']=='graphql' and decision.action!='close_hypothesis'):
-                transport=json.loads(a['transport'] or '{}'); proxy=transport.get('proxy_url') if transport.get('mode')=='burp' else None
-                result=await graphql_introspection(t['url'],{},proxy,transport.get('verify_tls',True))
-                evpath=ASSESS/aid/'evidence'/'raw'/f'{uid("GQL")}.json';evpath.write_text(json.dumps(result.model_dump(),indent=2,default=str));eid=uid('EV')
-                with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,'graphql-introspection',f"GraphQL introspection: {result.status}",str(evpath),sha256(evpath),now()))
-                emit(aid,'evidence.created','GraphQL introspection evidence captured',{'evidence_id':eid,'facts':result.facts})
-                hid=uid('HYP'); schema=bool(result.facts.get('schema_returned')); status='needs_work' if schema else 'no_effect'; reason='Schema returned; context and validation gates required.' if schema else 'No schema returned for tested request.'
-                with conn() as c:c.execute('INSERT INTO hypotheses VALUES(?,?,?,?,?,?,?,?)',(hid,aid,'GRAPHQL_INTROSPECTION','Unauthenticated callers can enumerate the GraphQL schema',status,reason,now(),now()))
-        except Exception as e:emit(aid,'error','Agent step failed',{'target_id':t['id'],'error':str(e)})
-    with conn() as c:c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('complete','COVERAGE_REVIEW',now(),rid));c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('complete',now(),aid))
-    emit(aid,'run.state','Assessment loop complete',{'run_id':rid})
 
 @app.post('/api/assessments/{aid}/agent-run')
 async def agent_run(aid:str):
@@ -328,12 +313,16 @@ def pause_run(rid:str):
     emit(r['assessment_id'],'run.state','Run paused',{'run_id':rid});return {'data':{'id':rid,'status':'paused'}}
 
 @app.post('/api/runs/{rid}/resume')
-def resume_run(rid:str):
+async def resume_run(rid:str):
     with conn() as c:
         r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
         if not r:raise HTTPException(404,'run not found')
         c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('running',now(),rid))
-    emit(r['assessment_id'],'run.state','Run resumed',{'run_id':rid});return {'data':{'id':rid,'status':'running'}}
+        has_state=bool(c.execute('SELECT 1 FROM graph_states WHERE run_id=?',(rid,)).fetchone())
+    emit(r['assessment_id'],'run.state','Run resumed',{'run_id':rid})
+    if has_state and r['phase']=='PENTEST_LOOP':  # re-enter the autonomous loop from persisted graph state
+        asyncio.create_task(agent_loop(r['assessment_id'],rid))
+    return {'data':{'id':rid,'status':'running'}}
 
 @app.post('/api/runs/{rid}/cancel')
 def cancel_run(rid:str):
@@ -485,10 +474,8 @@ def curl_export(aid:str,x:CurlExportRequest):
 @app.post('/api/assessments/{aid}/correlate-findings')
 def correlate_findings_endpoint(aid:str):
     with conn() as c:
-        hs=[]
-        for r in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,)):
-            h=dict(r);h['evidence_ids']=[];hs.append(h)
-        findings=correlate_hypotheses(hs)
+        rows=c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,)).fetchall()
+        findings=correlate_hypotheses(_hyp_dicts(rows))  # correlate_hypotheses only emits validated ones
         for f in findings:
             c.execute('INSERT OR REPLACE INTO findings VALUES(?,?,?,?,?,?,?,?)',(f['id'],aid,f['title'],f['severity'],'validated',f['description'],json.dumps(f['evidence_ids']),now()))
     return {'data':findings}
@@ -635,5 +622,157 @@ def runtime_state(aid:str,x:StateRequest):
     try:s=validate_state(x.platform,x.state)
     except ValueError as e:raise HTTPException(400,str(e))
     emit(aid,'runtime.state',f"Runtime state {x.state}: {s['description']}",s);return {'data':s}
+
+# --- autonomous multi-phase agent loop (budgeted, hypothesis-driven, scope-enforced) ---
+NETWORK_TOOLS={'graphql_introspection','http_parameter_probe','cors_check','tls_certificate','google_maps_key_check','firebase_auth_config_check'}
+
+def resolve_args(d,target,transport):
+    """Merge the model's typed_arguments with server-owned connection params.
+    The server (not the model) sets the destination so a target host can never be escaped,
+    and SECRET-* handles are swapped for their values from the in-memory vault at call time."""
+    args=dict(d.typed_arguments or {})
+    name=d.tool_name or ''
+    if name in NETWORK_TOOLS:
+        args['url']=target['url']                                   # server owns the destination host
+        if name!='tls_certificate':
+            args.setdefault('headers',{})
+            args['proxy']=transport.get('proxy_url') if transport.get('mode')=='burp' else None
+            args['verify']=transport.get('verify_tls',True)
+        if 'payload_class' in args and 'payloads' not in args:
+            args['payloads']=PAYLOADS.get(args.pop('payload_class'),[])
+    for k,v in list(args.items()):
+        if isinstance(v,str) and v.startswith('SECRET-'):
+            try:args[k]=VAULT.get(v)
+            except KeyError:pass
+    return args
+
+def assemble_context(c,a,target,state,usage,profile):
+    open_h=[{'id':r['id'],'class':r['class'],'claim':r['claim'],'status':r['status']} for r in c.execute("SELECT id,class,claim,status FROM hypotheses WHERE assessment_id=? AND status IN ('open','discovered','needs_work','unvalidated')",(a['id'],))]
+    ev=[redact_text(r['summary'] or '') for r in c.execute('SELECT summary FROM evidence WHERE assessment_id=? ORDER BY created_at DESC LIMIT 15',(a['id'],))]
+    gaps=[r['control'] for r in c.execute("SELECT control FROM coverage WHERE assessment_id=? AND status='untested'",(a['id'],))]
+    tools=capabilities.tools_for(target['kind'],profile)
+    return {'application_profile':{'environment':a['environment']},'confirmed_target':{'id':target['id'],'url':target['url'],'host':target['host'],'kind':target['kind']},'open_hypotheses':open_h,'recent_evidence':ev,'coverage_gaps':gaps,'allowed_tools':[{'name':t['name'],'description':t['description'],'side_effect_class':t['side_effect_class']} for t in tools],'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
+
+def _hyp_dicts(rows):
+    out=[]
+    for r in rows:
+        h=dict(r);h['facts']=json.loads(h['facts']) if h.get('facts') else {};h['evidence_ids']=json.loads(h['evidence_ids']) if h.get('evidence_ids') else [];out.append(h)
+    return out
+
+def _upsert_hypothesis(aid,target,d,target_evidence,closed=False):
+    args=d.typed_arguments or {}
+    hid=args.get('hypothesis_id') or uid('HYP')
+    klass=args.get('class') or 'OBSERVATION'
+    claim=args.get('claim') or d.objective or klass.replace('_',' ').title()
+    facts=args.get('facts') if isinstance(args.get('facts'),dict) else {}
+    with conn() as c:
+        ex=c.execute('SELECT facts,evidence_ids FROM hypotheses WHERE id=?',(hid,)).fetchone()
+        prev_facts=json.loads(ex['facts']) if ex and ex['facts'] else {}
+        prev_ev=json.loads(ex['evidence_ids']) if ex and ex['evidence_ids'] else []
+        merged_facts={**prev_facts,**facts}
+        merged_ev=sorted(set(prev_ev)|set(target_evidence))
+        impact=merged_facts.get('impact') if isinstance(merged_facts.get('impact'),dict) else {}
+        sev,_=severity_for(klass,impact)
+        status='rejected' if closed else (args.get('status') or 'needs_work')
+        title=args.get('title') or claim
+        if ex:
+            c.execute('UPDATE hypotheses SET class=?,claim=?,status=?,reason=?,facts=?,evidence_ids=?,target_id=?,severity=?,title=?,updated_at=? WHERE id=?',(klass,claim,status,d.evidence_interpretation or '',json.dumps(merged_facts),json.dumps(merged_ev),target['id'],sev,title,now(),hid))
+        else:
+            c.execute('INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(hid,aid,klass,claim,status,d.evidence_interpretation or '',now(),now(),json.dumps(merged_facts),json.dumps(merged_ev),target['id'],sev,title))
+    return hid
+
+def _validate_open(aid):
+    with conn() as c:
+        rows=c.execute("SELECT * FROM hypotheses WHERE assessment_id=? AND status!='rejected'",(aid,)).fetchall()
+        scope=bool(c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone())
+        allev={x['id']:dict(x) for x in c.execute('SELECT * FROM evidence WHERE assessment_id=?',(aid,))}
+        for r in rows:
+            h=dict(r);h['facts']=json.loads(h['facts']) if h.get('facts') else {}
+            evids=json.loads(h['evidence_ids']) if h.get('evidence_ids') else []
+            ev=[allev[i] for i in evids if i in allev]
+            status,gates=evaluate_hypothesis(h,ev,scope)
+            c.execute('UPDATE hypotheses SET status=?,reason=?,updated_at=? WHERE id=?',(status,'; '.join(f'{g.gate}:{g.reason}' for g in gates),now(),h['id']))
+
+def finalize(aid,rid,state):
+    with conn() as c:
+        seed_coverage(c,aid)                                         # COVERAGE_REVIEW
+        rows=c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,)).fetchall()
+        findings=correlate_hypotheses(_hyp_dicts(rows))              # CORRELATE (validated only)
+        for f in findings:
+            c.execute('INSERT OR REPLACE INTO findings VALUES(?,?,?,?,?,?,?,?)',(f['id'],aid,f['title'],f['severity'],'validated',f['description'],json.dumps(f['evidence_ids']),now()))
+        c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('complete','COMPLETE',now(),rid))
+        c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('complete',now(),aid))
+        state.phase='COMPLETE';state.status='complete'
+        c.execute('INSERT OR REPLACE INTO graph_states VALUES(?,?,?,?)',(rid,aid,state.to_json(),now()))
+    emit(aid,'run.state','Assessment loop complete',{'run_id':rid,'findings':len(findings)})
+
+def _run_status(rid):
+    with conn() as c:r=c.execute('SELECT status FROM runs WHERE id=?',(rid,)).fetchone()
+    return r['status'] if r else None
+
+async def agent_loop_core(aid,rid,runtime):
+    """One budgeted decision per iteration: ORIENT -> SELECT_ACTION -> ACT -> OBSERVE -> REASON -> VALIDATE,
+    looping per confirmed target until the model finishes, budget/no-progress trips, or a human checkpoint."""
+    with conn() as c:
+        arow=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
+        if not arow:return
+        a=dict(arow)
+        targets=[dict(x) for x in c.execute("SELECT * FROM targets WHERE assessment_id=? AND decision='active'",(aid,))]
+        srow=c.execute('SELECT state_json FROM graph_states WHERE run_id=?',(rid,)).fetchone()
+    profile=a.get('capability_profile') or 'internal_disposable_uat'
+    transport=json.loads(a.get('transport') or '{}')
+    state=GraphState.from_json(srow['state_json']) if srow else GraphState(assessment_id=aid,run_id=rid,phase='PLAN')
+    state.completed_tool_fingerprints=state.completed_tool_fingerprints or []
+    def _persist():
+        with conn() as c:c.execute('INSERT OR REPLACE INTO graph_states VALUES(?,?,?,?)',(rid,aid,state.to_json(),now()))
+    def _checkpoint(reason,extra=None):
+        state.status='paused';state.human_checkpoint_id=f'CHK-{uuid.uuid4()}';state.phase='WAIT_SCOPE';_persist()
+        with conn() as c:c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('paused',now(),rid))
+        emit(aid,'checkpoint.required',reason,{**(extra or {}),'run_id':rid})
+    emit(aid,'qwen.decision','Autonomous assessment loop started',{'run_id':rid,'targets':len(targets),'profile':profile})
+    cap=getattr(getattr(runtime,'budget',None),'max_attempts_per_hypothesis',25)
+    for target in targets[:50]:
+        target_evidence=[];state.phase='HYPOTHESIZE';state.current_objective=f"Assess {target['host']}{target['base_path']}";state.loop_iteration+=1;_persist()
+        attempts=0;finished=False
+        while attempts<cap:
+            attempts+=1
+            if _run_status(rid) in ('paused','cancelled'):_persist();return
+            with conn() as c:ctx=assemble_context(c,a,target,state,getattr(runtime,'usage',None),profile)
+            step=await runtime.next(ctx)
+            if step.get('status')!='decision':
+                emit(aid,'run.state',f"Loop halted: {step.get('status')}",step);finished=True;break
+            d=PentesterDecision(**step['decision']);emit(aid,'qwen.decision',d.concise_reason,step['decision'])
+            if d.action=='human_checkpoint':
+                _checkpoint(d.objective or 'Human checkpoint requested');return
+            if d.action=='run_tool':
+                if d.side_effect_class not in capabilities.allowed_side_effects(profile):
+                    _checkpoint(f'{d.side_effect_class} action requires confirmation',{'tool':d.tool_name});return
+                if not capabilities.tool_permitted(d.tool_name or '',target['kind'],profile):
+                    emit(aid,'error',f'Tool not permitted by profile: {d.tool_name}',{'profile':profile})
+                else:
+                    try:
+                        args=resolve_args(d,target,transport);res=await invoke_registered_tool(d.tool_name,args,allowed_scope=True)
+                        path=ASSESS/aid/'evidence'/'raw'/f'{uid("TOOL")}.json';path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(res,indent=2,default=str));eid=uid('EV')
+                        with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'tool-{d.tool_name}',redact_text(f'{d.tool_name} on {target["host"]}'),str(path),sha256(path),now()))
+                        emit(aid,'evidence.created',f'{d.tool_name} completed',{'evidence_id':eid,'fingerprint':res['fingerprint']})
+                        target_evidence.append(eid);state.completed_tool_fingerprints.append(res['fingerprint'])
+                        u=getattr(runtime,'usage',None)
+                        if u:u.tool_attempts=getattr(u,'tool_attempts',0)+1
+                    except (ExecutionError,TypeError,KeyError,Exception) as e:
+                        emit(aid,'error',f'Tool {d.tool_name} failed',{'error':str(e)})
+                state.phase='OBSERVE';_persist()
+            elif d.action in ('update_hypothesis','close_hypothesis'):
+                _upsert_hypothesis(aid,target,d,target_evidence,closed=(d.action=='close_hypothesis'));state.phase='REASON';_persist()
+            elif d.action=='finish_phase':
+                break
+            _validate_open(aid)                                      # VALIDATE each open hypothesis against its evidence
+            state.phase='ORIENT';_persist()
+        if finished:break
+    finalize(aid,rid,state)
+
+async def agent_loop(aid,rid):
+    with conn() as c:a=c.execute('SELECT model FROM assessments WHERE id=?',(aid,)).fetchone()
+    runtime=AgentRuntime((a['model'] if a else 'qwen3-14b:40k'),os.getenv('OLLAMA_URL','http://127.0.0.1:11434'))
+    await agent_loop_core(aid,rid,runtime)
 
 app.mount('/',StaticFiles(directory=str(ROOT/'frontend'),html=True),name='frontend')
