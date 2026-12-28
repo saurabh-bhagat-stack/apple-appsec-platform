@@ -1,4 +1,6 @@
 # Changelog
+## 0.16.0
+- The loop now advertises each tool's model-arg schema to the model in `allowed_tools` (`tool_schemas.model_arg_spec`), and the system prompt tells it to populate `typed_arguments` to match and to omit server-injected connection params, so a live model fills tool args correctly instead of guessing.
 ## 0.15.0
 - Added per-tool network argument schemas (`tool_schemas.py`): the loop validates the model's `typed_arguments` against each network tool's real signature before dispatch and injects server-owned connection params, replacing the generic merge that passed kwargs some tools don't accept (`cors_check` has no `headers`; the provider key checks take `key`/`proxy` only). Missing/invalid args now raise a clear `ToolArgError` instead of a `TypeError`.
 ## 0.14.0

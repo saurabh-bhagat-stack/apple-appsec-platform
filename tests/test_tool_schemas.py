@@ -1,5 +1,5 @@
 import pytest
-from backend.app.tool_schemas import build_network_args, is_network_tool, ToolArgError
+from backend.app.tool_schemas import build_network_args, is_network_tool, ToolArgError, model_arg_spec
 
 TARGET = {'id': 'T', 'url': 'https://uat.example.test/api', 'host': 'uat.example.test', 'kind': 'http'}
 DIRECT = {'mode': 'direct'}
@@ -52,3 +52,12 @@ def test_provider_key_check_takes_key_and_proxy_only():
 def test_unknown_model_args_are_dropped():
     args = build_network_args('graphql_introspection', {'bogus': 1, 'url': 'https://evil/'}, TARGET, DIRECT)
     assert 'bogus' not in args and args['url'] == TARGET['url']
+
+
+def test_model_arg_spec_advertises_only_model_args():
+    spec = model_arg_spec('http_parameter_probe')
+    assert spec['body']['required'] and spec['body']['type'] == 'dict'
+    assert spec['payload_class']['enum'] and spec['method']['default'] == 'POST'
+    assert 'url' not in spec and 'proxy' not in spec          # server-injected, not advertised
+    assert model_arg_spec('cors_check') == {}                 # no model args
+    assert model_arg_spec('not_a_tool') == {}

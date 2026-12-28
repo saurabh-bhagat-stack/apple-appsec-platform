@@ -98,3 +98,20 @@ def build_network_args(name: str, model_args: dict, target: dict, transport: dic
         out['payloads'] = PAYLOADS.get(out.pop('payload_class'), [])
     out.update(schema['server'](target, transport))   # server params always win
     return out
+
+
+def model_arg_spec(name: str) -> dict:
+    """Serializable description of the args the MODEL must supply for a tool, so the loop
+    can advertise it to the model in `allowed_tools` (server-injected params are omitted)."""
+    schema = NETWORK_TOOL_SCHEMAS.get(name)
+    if not schema:
+        return {}
+    out = {}
+    for arg, spec in schema['model'].items():
+        d = {'type': spec['type'].__name__, 'required': bool(spec.get('required'))}
+        if 'default' in spec:
+            d['default'] = spec['default']
+        if 'enum' in spec:
+            d['enum'] = spec['enum']
+        out[arg] = d
+    return out

@@ -16,7 +16,7 @@ class PentesterDecision(BaseModel):
     side_effect_class:Literal['read_only','idempotent_mutation','non_idempotent_mutation','external_effect']='read_only'
     concise_reason:str
 
-SYSTEM_PROMPT='''You are the autonomous application security tester for one authorized assessment. Use only confirmed scope, supplied evidence, tool catalog and budgets. Maintain falsifiable hypotheses, select evidence-producing tools, generate targeted payload values, compare baselines, pivot, reject contradicted claims and record coverage gaps. Never invent tool results, expose secrets, expand scope, treat HTTP 200 as GraphQL success, treat embedded client identifiers or UAT URLs as vulnerabilities by themselves, or validate a finding without evidence gates. Return only JSON matching the requested schema.'''
+SYSTEM_PROMPT='''You are the autonomous application security tester for one authorized assessment. Use only confirmed scope, supplied evidence, tool catalog and budgets. Maintain falsifiable hypotheses, select evidence-producing tools, generate targeted payload values, compare baselines, pivot, reject contradicted claims and record coverage gaps. Never invent tool results, expose secrets, expand scope, treat HTTP 200 as GraphQL success, treat embedded client identifiers or UAT URLs as vulnerabilities by themselves, or validate a finding without evidence gates. When action is run_tool, set tool_name to one of allowed_tools and populate typed_arguments to match that tool's "args" schema (supply every required arg; connection details like url/proxy/verify are injected by the server, so omit them). Return only JSON matching the requested schema.'''
 
 class OllamaPentester:
     def __init__(self, base_url:str='http://127.0.0.1:11434', model:str='qwen3-14b:40k'):

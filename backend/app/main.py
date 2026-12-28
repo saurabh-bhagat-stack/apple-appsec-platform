@@ -647,7 +647,7 @@ def assemble_context(c,a,target,state,usage,profile):
     ev=[redact_text(r['summary'] or '') for r in c.execute('SELECT summary FROM evidence WHERE assessment_id=? ORDER BY created_at DESC LIMIT 15',(a['id'],))]
     gaps=[r['control'] for r in c.execute("SELECT control FROM coverage WHERE assessment_id=? AND status='untested'",(a['id'],))]
     tools=capabilities.tools_for(target['kind'],profile)
-    return {'application_profile':{'environment':a['environment']},'confirmed_target':{'id':target['id'],'url':target['url'],'host':target['host'],'kind':target['kind']},'open_hypotheses':open_h,'recent_evidence':ev,'coverage_gaps':gaps,'allowed_tools':[{'name':t['name'],'description':t['description'],'side_effect_class':t['side_effect_class']} for t in tools],'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
+    return {'application_profile':{'environment':a['environment']},'confirmed_target':{'id':target['id'],'url':target['url'],'host':target['host'],'kind':target['kind']},'open_hypotheses':open_h,'recent_evidence':ev,'coverage_gaps':gaps,'allowed_tools':[{'name':t['name'],'description':t['description'],'side_effect_class':t['side_effect_class'],'args':tool_schemas.model_arg_spec(t['name'])} for t in tools],'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
 
 def _hyp_dicts(rows):
     out=[]
