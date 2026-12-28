@@ -102,7 +102,43 @@ def analyze_artifact(src:Path,workspace:Path,evidence:Path)->dict[str,ToolResult
     results['plists']=parse_plists(workspace,evidence/'plists.json')
     results['strings']=extract_strings(workspace,evidence/'strings.json')
     results['macho']=macho_analyze(workspace,evidence/'macho.json')
+    results.update(deep_static_analysis(workspace,evidence))
     return results
+
+def deep_static_analysis(root:Path,evidence:Path)->dict[str,ToolResult]:
+    """Run the full Apple static-analysis battery over an extracted artifact tree.
+    Each analyzer is best-effort: a failure or a missing host tool becomes a limitation,
+    never an exception, so the whole battery always returns a result per applicable check.
+    Lazy imports avoid an import cycle (the analyzers import ToolResult from this module)."""
+    evidence.mkdir(parents=True,exist_ok=True)
+    from backend.app.local_checks import scan_text_storage,sqlite_inventory
+    from backend.app.package_analysis import installer_script_scan,launch_plist_graph
+    from backend.app.macos import persistence_graph,permission_inventory
+    from backend.app.privacy import privacy_manifest,usage_descriptions
+    from backend.app.apple_tools import ios_info_plist
+    from backend.app.hermes import detect_hbc
+    from backend.app.update_analysis import detect_updaters
+    out:dict[str,ToolResult]={}
+    def guard(name,fn):
+        try:out[name]=fn()
+        except Exception as e:out[name]=ToolResult(status='error',limitations=[str(e)])
+    apps=[p for p in root.rglob('*.app') if p.is_dir()][:5]
+    info=next((p for p in root.rglob('Info.plist')),None)
+    xcpriv=next((p for p in root.rglob('*.xcprivacy')),None)
+    jsbundle=next((p for p in root.rglob('main.jsbundle')),None)
+    guard('local_storage',lambda:scan_text_storage(root,evidence/'local_storage.json'))
+    guard('sqlite_inventory',lambda:sqlite_inventory(root,evidence/'sqlite_inventory.json'))
+    guard('installer_scripts',lambda:installer_script_scan(root,evidence/'installer_scripts.json'))
+    guard('launch_plists',lambda:launch_plist_graph(root,evidence/'launch_plists.json'))
+    guard('mac_persistence',lambda:persistence_graph(root,evidence/'mac_persistence.json'))
+    guard('writable_paths',lambda:permission_inventory(root,evidence/'writable_paths.json'))
+    if info:guard('usage_descriptions',lambda:usage_descriptions(info))
+    if info and info.parent.suffix=='.app':guard('ios_info_plist',lambda:ios_info_plist(info.parent))
+    if xcpriv:guard('privacy_manifest',lambda:privacy_manifest(xcpriv))
+    if jsbundle:guard('hermes',lambda:detect_hbc(jsbundle.parent))
+    for app in apps:
+        if (app/'Contents'/'Info.plist').exists():guard(f'updaters:{app.name}',lambda app=app:detect_updaters(app,evidence/f'updaters_{app.name}.json'))
+    return out
 
 async def graphql_introspection(url:str,headers:dict,proxy:str|None=None,verify=True)->ToolResult:
     q='query IntrospectionQuery { __schema { queryType { name } mutationType { name } types { name kind } } }'
