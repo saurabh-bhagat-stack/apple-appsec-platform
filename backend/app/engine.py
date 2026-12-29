@@ -16,7 +16,41 @@ class PentesterDecision(BaseModel):
     side_effect_class:Literal['read_only','idempotent_mutation','non_idempotent_mutation','external_effect']='read_only'
     concise_reason:str
 
-SYSTEM_PROMPT='''You are the autonomous application security tester for one authorized assessment. Use only confirmed scope, supplied evidence, tool catalog and budgets. Maintain falsifiable hypotheses, select evidence-producing tools, generate targeted payload values, compare baselines, pivot, reject contradicted claims and record coverage gaps. Never invent tool results, expose secrets, expand scope, treat HTTP 200 as GraphQL success, treat embedded client identifiers or UAT URLs as vulnerabilities by themselves, or validate a finding without evidence gates. When action is run_tool, set tool_name to one of allowed_tools and populate typed_arguments to match that tool's "args" schema (supply every required arg; connection details like url/proxy/verify are injected by the server, so omit them). Return only JSON matching the requested schema.'''
+SYSTEM_PROMPT='''You are the autonomous application security tester for one authorized assessment. Use only confirmed scope, supplied evidence, tool catalog and budgets. Maintain falsifiable hypotheses, select evidence-producing tools, generate targeted payload values, compare baselines, pivot, reject contradicted claims and record coverage gaps. Never invent tool results, expose secrets, expand scope, treat HTTP 200 as GraphQL success, treat embedded client identifiers or UAT URLs as vulnerabilities by themselves, or validate a finding without evidence gates. When action is run_tool, set tool_name to one of allowed_tools and populate typed_arguments to match that tool's "args" schema (supply every required arg; connection details like url/proxy/verify are injected by the server, so omit them). When context "mode" is "validate_candidate" you are confirming one static candidate: produce its required_evidence with an allowed tool, then update_hypothesis using the SAME candidate id (typed_arguments.hypothesis_id) and set facts.reproduction, facts.confirmed_impact, facts.realistic_attacker_path and facts.client_reproducible once demonstrated; if the proof needs a device, runtime state or a human action you cannot perform choose human_checkpoint; if it is expected behaviour or disproven choose close_hypothesis. Set side_effect_class to the least-invasive class that fits, preferring read_only. Return exactly one JSON object and nothing else: no prose, no explanation, no markdown code fences.'''
+
+_ACTIONS=('run_tool','update_hypothesis','close_hypothesis','finish_phase','human_checkpoint')
+
+def parse_decision(raw:str)->PentesterDecision:
+    """Tolerant parse of a model response into a PentesterDecision. Strips markdown fences and any
+    surrounding prose, extracts the first balanced JSON object, and fills cosmetic fields the model
+    sometimes omits. A valid `action` is still REQUIRED -- a missing/invalid one raises so the run
+    records a model failure rather than inventing a decision."""
+    s=(raw or '').strip()
+    s=re.sub(r'^```[a-zA-Z0-9]*\s*','',s);s=re.sub(r'\s*```$','',s).strip()
+    obj=None
+    try:obj=json.loads(s)
+    except Exception:
+        i=s.find('{')
+        if i>=0:
+            depth=0;instr=esc=False
+            for j in range(i,len(s)):
+                ch=s[j]
+                if esc:esc=False;continue
+                if ch=='\\':esc=True;continue
+                if ch=='"':instr=not instr
+                elif not instr and ch=='{':depth+=1
+                elif not instr and ch=='}':
+                    depth-=1
+                    if depth==0:
+                        try:obj=json.loads(s[i:j+1])
+                        except Exception:obj=None
+                        break
+    if not isinstance(obj,dict):raise ValueError('model did not return a JSON object')
+    if obj.get('action') not in _ACTIONS:raise ValueError(f'model returned no valid action: {obj.get("action")!r}')
+    obj.setdefault('objective','(unspecified)')
+    obj.setdefault('evidence_interpretation','')
+    obj.setdefault('concise_reason',obj.get('objective') or obj['action'])
+    return PentesterDecision.model_validate(obj)
 
 class OllamaPentester:
     def __init__(self, base_url:str='http://127.0.0.1:11434', model:str='qwen3-14b:40k'):
@@ -27,7 +61,7 @@ class OllamaPentester:
         async with httpx.AsyncClient(timeout=180) as c:
             r=await c.post(self.base_url+'/api/generate',json={'model':self.model,'prompt':prompt,'stream':False,'format':'json'})
             r.raise_for_status(); raw=r.json().get('response','{}')
-        return PentesterDecision.model_validate_json(raw)
+        return parse_decision(raw)
 
 class ToolResult(BaseModel):
     status:Literal['ok','error','blocked']='ok'; facts:dict[str,Any]={}; limitations:list[str]=[]; artifacts:list[str]=[]
