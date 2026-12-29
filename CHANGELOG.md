@@ -1,4 +1,6 @@
 # Changelog
+## 0.34.1
+- UI audit pass: the assessment tab bar now highlights the active tab (it never did); Dashboard assessment status is a pill (consistent with the environment pill); the Readiness device-registration form lays its fields out in a responsive column grid instead of full-width stacked inputs.
 ## 0.34.0
 - Up-front authorization: New Assessment now has an Authorization section (capability profile + 'Pre-authorize this engagement now' + optional in-scope host allowlist). Pre-authorizing is the human scope decision made at creation — it sets the profile, marks the assessment ready and scope_version=1.
 - With a pre-authorized assessment, Run full assessment goes end to end with NO mid-run stop: static discovery -> auto-apply the host allowlist (matching hosts active, others excluded) -> autonomous agent. Non-pre-authorized assessments still hit the scope gate (back-compatible).

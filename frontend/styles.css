@@ -4,3 +4,4 @@ section#app{margin-top:14px}
 .grid .card>button,.grid .card>.pill{margin-top:auto}
 .grid .card .actions{margin-top:auto}
 .adv{margin-top:12px;border-top:1px solid #e9eff6;padding-top:10px}.adv summary{cursor:pointer;color:#60748b;font-size:14px}.adv .actions{margin-top:10px}
+.formgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0 16px}
