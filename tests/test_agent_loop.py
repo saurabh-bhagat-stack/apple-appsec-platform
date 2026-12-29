@@ -271,3 +271,10 @@ def test_web_scan_requires_active_target():
     aid, tid, rid = _new_assessment_with_active_target()
     # unknown target id -> refused, no network performed
     assert c.post(f'/api/assessments/{aid}/targets/NOPE/web-scan').status_code == 403
+
+
+def test_upload_rejects_oversized_artifact(monkeypatch):
+    monkeypatch.setenv('APPLE_APPSEC_MAX_UPLOAD', '10')
+    aid = c.post('/api/assessments', json={'name': 'big', 'environment': 'uat'}).json()['data']['id']
+    r = c.post(f'/api/assessments/{aid}/artifacts', files={'file': ('x.ipa', b'0123456789ABCDEF')})
+    assert r.status_code == 413

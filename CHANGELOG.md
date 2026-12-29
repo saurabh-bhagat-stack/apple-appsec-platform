@@ -1,4 +1,8 @@
 # Changelog
+## 0.25.0
+- Network-side passive candidates: `net_hypotheses.derive` turns HTTP response headers/cookies, a CORS preflight and a TLS certificate into target-scoped candidate hypotheses (MISSING_HSTS, INSECURE_COOKIE, MISSING_SECURITY_HEADERS, VERBOSE_SERVER_HEADER, PERMISSIVE_CORS, WEAK_TLS_VERSION); new `POST /assessments/{aid}/targets/{tid}/web-scan` endpoint + a Discovery-tab "Web scan" button.
+- New Apple analyzers: `provisioning.py` parses `embedded.mobileprovision` (get-task-allow, ProvisionsAllDevices/ProvisionedDevices, wildcard keychain-access-groups) -> DEBUGGABLE_BINARY / DEV_PROVISIONING_PROFILE / OVERBROAD_ENTITLEMENT; `ios_info_plist` now also surfaces UIFileSharingEnabled (-> FILE_SHARING_ENABLED), MinimumOSVersion and LSApplicationQueriesSchemes.
+- Hardening: finding IDs are now deterministic (stable hash of class+component), so re-running an assessment's loop replaces findings instead of accumulating duplicates; artifact upload enforces a configurable max size (`APPLE_APPSEC_MAX_UPLOAD`, default 8 GiB) and cleans up the partial file on overflow (413).
 ## 0.24.0
 - Documentation brought in line with the platform. The README (previously a 16-line stub that still described the loop and analyzers as "remaining") is rewritten to cover the purpose, the six validation gates, the full pipeline, the deep static battery, device/runtime checkpoints, capability profiles and budgets, how to run and test, the API surface, the module layout, and the honest target-environment limitations. `IMPLEMENTATION_STATUS.md` and `NEXT_STEPS.md` updated to reflect what is built vs. what still needs a real device/macOS/Ollama environment.
 ## 0.23.0

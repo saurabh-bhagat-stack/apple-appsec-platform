@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json,uuid
+import hashlib,json
 from typing import Any
 
 def correlate_hypotheses(hypotheses:list[dict[str,Any]])->list[dict[str,Any]]:
@@ -13,7 +13,8 @@ def correlate_hypotheses(hypotheses:list[dict[str,Any]])->list[dict[str,Any]]:
         if not validated:continue
         evidence=[]
         for x in validated:evidence.extend(x.get('evidence_ids') or [])
-        out.append({'id':f'FND-{uuid.uuid4()}','class':klass,'component':component,'title':validated[0].get('title') or klass.replace('_',' ').title(),'severity':validated[0].get('severity','low'),'description':validated[0].get('description') or validated[0].get('claim',''),'evidence_ids':sorted(set(evidence)),'hypothesis_ids':[x.get('id') for x in validated]})
+        fid='FND-'+hashlib.sha1(f'{klass}|{component}'.encode()).hexdigest()[:12]  # stable across re-runs so INSERT OR REPLACE dedups
+        out.append({'id':fid,'class':klass,'component':component,'title':validated[0].get('title') or klass.replace('_',' ').title(),'severity':validated[0].get('severity','low'),'description':validated[0].get('description') or validated[0].get('claim',''),'evidence_ids':sorted(set(evidence)),'hypothesis_ids':[x.get('id') for x in validated]})
     return out
 
 def severity_for(klass:str,impact:dict[str,Any])->tuple[str,str]:

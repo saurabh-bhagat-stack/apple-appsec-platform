@@ -115,8 +115,13 @@ async def upload_artifact(aid:str,file:UploadFile=File(...)):
     with conn() as c:
         if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
     safe=Path(file.filename or 'artifact.bin').name; dst=ASSESS/aid/'inputs'/safe
+    MAX_UPLOAD=int(os.environ.get('APPLE_APPSEC_MAX_UPLOAD',str(8*1024*1024*1024)));total=0
     with open(dst,'wb') as f:
-        while b:=await file.read(1024*1024): f.write(b)
+        while b:=await file.read(1024*1024):
+            total+=len(b)
+            if total>MAX_UPLOAD:
+                f.close();dst.unlink(missing_ok=True);raise HTTPException(413,f'artifact exceeds max upload size ({MAX_UPLOAD} bytes)')
+            f.write(b)
     typ,platform=detect_type(safe); arid=uid('ART')
     with conn() as c:c.execute('INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?)',(arid,aid,typ,str(dst),sha256(dst),dst.stat().st_size,platform,now()))
     emit(aid,'artifact.ingested',f'Artifact ingested: {safe}',{'artifact_id':arid,'type':typ,'platform':platform})
