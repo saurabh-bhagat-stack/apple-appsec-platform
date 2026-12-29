@@ -556,6 +556,26 @@ with conn() as c:
         c.execute(sql)
 with conn() as c:
     _ensure_col(c,'mcp_servers','tools_json','TEXT')   # cached tools/list (names+schemas) from the last test
+    _ensure_col(c,'mcp_servers','token_env','TEXT')    # name of an env var to seed the token from on startup (value never stored)
+
+def _seed_mcp_tokens_from_env():
+    # The vault is in-memory and cleared on every restart, so stored secret_handles
+    # are stale at boot. For connectors that name an env var in token_env, re-seed the
+    # vault from the live environment. Only the env var NAME is persisted, never the token.
+    seeded=[]
+    with conn() as c:
+        rows=c.execute('SELECT id,token_env,secret_handle FROM mcp_servers').fetchall()
+        for r in rows:
+            env=(r['token_env'] or '').strip()
+            if not env:continue
+            val=os.environ.get(env)
+            if not val:continue
+            if r['secret_handle']:VAULT.delete(r['secret_handle'])
+            h=VAULT.put(val,'mcp-token')
+            c.execute('UPDATE mcp_servers SET secret_handle=? WHERE id=?',(h,r['id']))
+            seeded.append(r['id'])
+    return seeded
+_seed_mcp_tokens_from_env()
 
 # ---------- Phase 0: device registration + environment readiness (preflight) ----------
 import socket as _socket
@@ -575,13 +595,16 @@ def register_device(aid:str,x:DeviceReg):
 
 # ---------- Stage 1: MCP server registry (configure external MCP connectors from the UI) ----------
 class McpServerReg(BaseModel):
-    name:str; url:str; transport:str='http'; token:str|None=None; enabled:bool=True
+    name:str; url:str; transport:str='http'; token:str|None=None; enabled:bool=True; token_env:str=''
 class McpTokenUpdate(BaseModel):
     token:str
+class McpTokenEnv(BaseModel):
+    token_env:str
 
 def _mcp_public(r):
+    env=(r['token_env'] or '') if 'token_env' in r.keys() else ''
     return {'id':r['id'],'name':r['name'],'transport':r['transport'],'url':r['url'],
-            'enabled':bool(r['enabled']),'has_token':bool(r['secret_handle']),
+            'enabled':bool(r['enabled']),'has_token':bool(r['secret_handle']),'token_env':env,
             'last_status':r['last_status'],'tool_count':r['tool_count']}
 
 @app.get('/api/mcp-servers')
@@ -594,10 +617,12 @@ def list_mcp_servers():
 def add_mcp_server(x:McpServerReg):
     if not x.name.strip() or not x.url.strip():raise HTTPException(400,'name and url are required')
     sid=uuid.uuid4().hex
-    h=VAULT.put(x.token,'mcp-token') if x.token else None   # token only as a vault handle; never persisted/echoed
+    env=(x.token_env or '').strip()
+    tok=x.token or (os.environ.get(env) if env else None)   # explicit token, else seed from the named env var
+    h=VAULT.put(tok,'mcp-token') if tok else None           # token only as a vault handle; never persisted/echoed
     with conn() as c:
-        c.execute('INSERT INTO mcp_servers(id,name,transport,url,secret_handle,enabled,last_status,tool_count,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                  (sid,x.name.strip(),x.transport,x.url.strip(),h,1 if x.enabled else 0,None,None,now()))
+        c.execute('INSERT INTO mcp_servers(id,name,transport,url,secret_handle,enabled,last_status,tool_count,token_env,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                  (sid,x.name.strip(),x.transport,x.url.strip(),h,1 if x.enabled else 0,None,None,env,now()))
         r=c.execute('SELECT * FROM mcp_servers WHERE id=?',(sid,)).fetchone()
     return {'data':_mcp_public(r)}
 
@@ -632,6 +657,24 @@ def set_mcp_token(sid:str, x:McpTokenUpdate):
         h=VAULT.put(x.token,'mcp-token')
         c.execute('UPDATE mcp_servers SET secret_handle=? WHERE id=?',(h,sid))
     return {'data':{'ok':True}}
+
+@app.post('/api/mcp-servers/{sid}/token-env')
+def set_mcp_token_env(sid:str, x:McpTokenEnv):
+    # Bind the connector to an env var that holds its token. Only the var NAME is
+    # stored; the token is re-seeded from the environment on every startup. Seed now
+    # too (if the var is set) so it works without a restart. Clear by passing ''.
+    env=(x.token_env or '').strip()
+    with conn() as c:
+        row=c.execute('SELECT secret_handle FROM mcp_servers WHERE id=?',(sid,)).fetchone()
+        if not row:raise HTTPException(404,'mcp server not found')
+        c.execute('UPDATE mcp_servers SET token_env=? WHERE id=?',(env,sid))
+        seeded=False
+        if env and os.environ.get(env):
+            if row['secret_handle']:VAULT.delete(row['secret_handle'])
+            h=VAULT.put(os.environ[env],'mcp-token')
+            c.execute('UPDATE mcp_servers SET secret_handle=? WHERE id=?',(h,sid))
+            seeded=True
+    return {'data':{'ok':True,'token_env':env,'seeded':seeded,'env_present':bool(env and os.environ.get(env))}}
 
 @app.post('/api/mcp-servers/{sid}/test')
 def test_mcp_server(sid:str):

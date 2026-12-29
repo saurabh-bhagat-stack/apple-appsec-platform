@@ -1,4 +1,6 @@
 # Changelog
+## 0.37.0
+- MCP connectors can bind their token to an **environment variable** (`token_env`): the app stores only the variable NAME, and re-seeds the in-memory vault from the live environment on every startup. Set once (e.g. `export BURP_MCP_TOKEN=...` where the server launches) and a static token like Burp's auto-reloads across restarts with no re-entry — the value is still never written to disk. New `POST /api/mcp-servers/{id}/token-env`, a 'Use env var' control on each connector card, and a 'Token env var' field on Add server. Manual per-restart re-save remains for rotating/one-off tokens.
 ## 0.36.0
 - MCP connectors can now **re-save a bearer token** without recreating the server: new `POST /api/mcp-servers/{id}/token` and a 'Re-save token' control on each connector card. Previously the only way to supply a token was 'Add server', which created a duplicate (the cause of an earlier 401 on the stale row). The token stays in the in-memory vault only — never persisted — so it must be re-saved after a server restart; the connector test already flags this.
 ## 0.35.0

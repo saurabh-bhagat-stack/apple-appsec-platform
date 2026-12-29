@@ -126,3 +126,37 @@ def test_set_mcp_token_endpoint():
     # empty token rejected, unknown id 404
     assert c.post(f'/api/mcp-servers/{sid}/token', json={'token': '  '}).status_code == 400
     assert c.post('/api/mcp-servers/nope/token', json={'token': 'x'}).status_code == 404
+
+
+# ---- token-env binding + startup seed (static token, survives restart) ----
+def test_token_env_bind_and_seed():
+    os.environ['TESTSEED_TOK'] = 'seed-value-123'
+    # create with a token_env that is present in the environment -> seeded on add
+    r = c.post('/api/mcp-servers', json={'name': 'EnvTok', 'url': 'http://127.0.0.1:9998/mcp', 'token_env': 'TESTSEED_TOK'})
+    sid = r.json()['data']['id']
+    assert r.json()['data']['has_token'] is True
+    assert r.json()['data']['token_env'] == 'TESTSEED_TOK'
+    # simulate a restart: clear the vault; the stored handle is now stale
+    from backend.app.secrets import VAULT as V
+    V.clear()
+    # startup seed re-populates connectors bound to a present env var
+    seeded = main._seed_mcp_tokens_from_env()
+    assert sid in seeded
+    row = next(s for s in c.get('/api/mcp-servers').json()['data'] if s['id'] == sid)
+    assert row['has_token'] is True
+    # and the seeded handle resolves to the env value
+    import sqlite3
+    with main.conn() as cc:
+        h = cc.execute('SELECT secret_handle FROM mcp_servers WHERE id=?', (sid,)).fetchone()['secret_handle']
+    assert V.get(h) == 'seed-value-123'
+
+def test_token_env_endpoint_missing_var():
+    # binding to an unset env var stores the name but seeds nothing
+    r = c.post('/api/mcp-servers', json={'name': 'EnvTok2', 'url': 'http://127.0.0.1:9997/mcp'})
+    sid = r.json()['data']['id']
+    resp = c.post(f'/api/mcp-servers/{sid}/token-env', json={'token_env': 'NOPE_NOT_SET_VAR'}).json()['data']
+    assert resp['token_env'] == 'NOPE_NOT_SET_VAR' and resp['env_present'] is False and resp['seeded'] is False
+    row = next(s for s in c.get('/api/mcp-servers').json()['data'] if s['id'] == sid)
+    assert row['token_env'] == 'NOPE_NOT_SET_VAR' and row['has_token'] is False
+    # clearing the binding
+    assert c.post(f'/api/mcp-servers/{sid}/token-env', json={'token_env': ''}).json()['data']['token_env'] == ''
