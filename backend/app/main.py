@@ -571,8 +571,8 @@ from backend.app import mcp_bridge as _mcp_bridge
 def _mcp_resolve(server:str):
     """Resolve an ENABLED mcp server by name or id -> (url, token, transport). Token from the vault."""
     with conn() as c:
-        row=c.execute('SELECT url,transport,secret_handle,enabled FROM mcp_servers WHERE (name=? OR id=?)',(server,server)).fetchone()
-    if not row or not row['enabled']:return None
+        row=c.execute('SELECT url,transport,secret_handle,enabled FROM mcp_servers WHERE (name=? OR id=?) AND enabled=1 ORDER BY created_at DESC LIMIT 1',(server,server)).fetchone()
+    if not row:return None
     token=None
     if row['secret_handle']:
         try:token=VAULT.get(row['secret_handle'])

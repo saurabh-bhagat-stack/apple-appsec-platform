@@ -1,4 +1,9 @@
 # Changelog
+## 0.32.0
+- Scope tab now has a capability-profile selector (internal_disposable_uat / read_only_prod / authorized_external_mcp / authorized_device_runtime / authorized_full_runtime); confirming scope stores it, and the selector preselects the assessment's current profile. This is how an engagement opts the agent into Burp/Frida tools from the UI.
+- Live-verified end to end: with authorized_external_mcp set, qwen3-14b autonomously chose `mcp_call` -> Burp (browser_list_requests, correctly argued) in the agent loop, and the run-path tool invocation returned live Burp data with evidence captured.
+- Resolver robustness: _mcp_resolve now returns the newest ENABLED server matching a name (ORDER BY created_at DESC), so a stale/duplicate registration can't shadow a live one with a dead vault token.
+- UI polish (audited at full desktop width): assessments table spacing + card styling, model cards equal-height with aligned actions, New Assessment hides Proxy URL unless Burp transport is chosen.
 ## 0.31.0
 - Stage 2: the autonomous agent can now DRIVE registered MCP tools. New gated `mcp_call` bridge tool (`mcp_bridge.py`) invokes a tool on an enabled MCP server; the server is resolved and its token fetched server-side (never through the model). `mcp_client.call_tool()` added (both dialects: standard `tools/call` and Burp's stateless `Mcp-Method`+`Mcp-Name`+`params._meta`). Verified LIVE against Burp (`task action=list` returned the real dashboard through the full bridge).
 - Capability profiles are now composable: `authorized_external_mcp` (MCP tools), `authorized_device_runtime` (on-device Frida), `authorized_full_runtime` (both). Privileged tools (device*/mcp) are offered only under profiles that authorize that privilege — so Burp/Frida never surface without an explicit per-engagement choice.
