@@ -441,7 +441,8 @@ with conn() as c:
       "CREATE TABLE IF NOT EXISTS graph_states(run_id TEXT PRIMARY KEY,assessment_id TEXT,state_json TEXT,updated_at TEXT)",
       "CREATE TABLE IF NOT EXISTS request_templates(id TEXT PRIMARY KEY,assessment_id TEXT,method TEXT,url TEXT,headers TEXT,body TEXT,secret_handles TEXT,created_at TEXT)",
       "CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY,assessment_id TEXT,run_id TEXT,hypothesis_id TEXT,kind TEXT,title TEXT,instructions TEXT,status TEXT,created_at TEXT,updated_at TEXT)",
-      "CREATE TABLE IF NOT EXISTS devices(assessment_id TEXT PRIMARY KEY,host TEXT,ssh_user TEXT,secret_handle TEXT,bundle_id TEXT,created_at TEXT)"]:
+      "CREATE TABLE IF NOT EXISTS devices(assessment_id TEXT PRIMARY KEY,host TEXT,ssh_user TEXT,secret_handle TEXT,bundle_id TEXT,created_at TEXT)",
+      "CREATE TABLE IF NOT EXISTS mcp_servers(id TEXT PRIMARY KEY,name TEXT,transport TEXT,url TEXT,secret_handle TEXT,enabled INTEGER,last_status TEXT,tool_count INTEGER,created_at TEXT)"]:
         c.execute(sql)
 
 # ---------- Phase 0: device registration + environment readiness (preflight) ----------
@@ -459,6 +460,70 @@ def register_device(aid:str,x:DeviceReg):
     h=VAULT.put(x.password,'device-ssh')          # password kept ONLY as a vault handle; never persisted or echoed
     with conn() as c:c.execute('INSERT OR REPLACE INTO devices VALUES(?,?,?,?,?,?)',(aid,x.host,x.ssh_user,h,x.bundle_id,now()))
     return {'data':{'host':x.host,'ssh_user':x.ssh_user,'bundle_id':x.bundle_id,'registered':True}}
+
+# ---------- Stage 1: MCP server registry (configure external MCP connectors from the UI) ----------
+class McpServerReg(BaseModel):
+    name:str; url:str; transport:str='http'; token:str|None=None; enabled:bool=True
+
+def _mcp_public(r):
+    return {'id':r['id'],'name':r['name'],'transport':r['transport'],'url':r['url'],
+            'enabled':bool(r['enabled']),'has_token':bool(r['secret_handle']),
+            'last_status':r['last_status'],'tool_count':r['tool_count']}
+
+@app.get('/api/mcp-servers')
+def list_mcp_servers():
+    with conn() as c:
+        rows=c.execute('SELECT * FROM mcp_servers ORDER BY created_at').fetchall()
+    return {'data':[_mcp_public(r) for r in rows]}   # never returns the token
+
+@app.post('/api/mcp-servers')
+def add_mcp_server(x:McpServerReg):
+    if not x.name.strip() or not x.url.strip():raise HTTPException(400,'name and url are required')
+    sid=uuid.uuid4().hex
+    h=VAULT.put(x.token,'mcp-token') if x.token else None   # token only as a vault handle; never persisted/echoed
+    with conn() as c:
+        c.execute('INSERT INTO mcp_servers(id,name,transport,url,secret_handle,enabled,last_status,tool_count,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                  (sid,x.name.strip(),x.transport,x.url.strip(),h,1 if x.enabled else 0,None,None,now()))
+        r=c.execute('SELECT * FROM mcp_servers WHERE id=?',(sid,)).fetchone()
+    return {'data':_mcp_public(r)}
+
+@app.delete('/api/mcp-servers/{sid}')
+def delete_mcp_server(sid:str):
+    with conn() as c:
+        row=c.execute('SELECT secret_handle FROM mcp_servers WHERE id=?',(sid,)).fetchone()
+        if not row:raise HTTPException(404,'mcp server not found')
+        if row['secret_handle']:VAULT.delete(row['secret_handle'])
+        c.execute('DELETE FROM mcp_servers WHERE id=?',(sid,))
+    return {'data':{'deleted':True}}
+
+@app.post('/api/mcp-servers/{sid}/toggle')
+def toggle_mcp_server(sid:str):
+    with conn() as c:
+        row=c.execute('SELECT enabled FROM mcp_servers WHERE id=?',(sid,)).fetchone()
+        if not row:raise HTTPException(404,'mcp server not found')
+        newv=0 if row['enabled'] else 1
+        c.execute('UPDATE mcp_servers SET enabled=? WHERE id=?',(newv,sid))
+    return {'data':{'enabled':bool(newv)}}
+
+@app.post('/api/mcp-servers/{sid}/test')
+def test_mcp_server(sid:str):
+    from backend.app.mcp_client import probe
+    with conn() as c:
+        row=c.execute('SELECT url,transport,secret_handle FROM mcp_servers WHERE id=?',(sid,)).fetchone()
+        if not row:raise HTTPException(404,'mcp server not found')
+    token=None; token_expired=False
+    if row['secret_handle']:
+        try:token=VAULT.get(row['secret_handle'])
+        except KeyError:token_expired=True   # vault is in-memory; cleared on restart -> re-save the token
+    res=probe(row['url'],token=token,transport=row['transport'])
+    status='connected' if res.get('ok') else 'failed'
+    with conn() as c:
+        c.execute('UPDATE mcp_servers SET last_status=?,tool_count=? WHERE id=?',(status,res.get('tool_count'),sid))
+    safe={'ok':res.get('ok'),'tool_count':res.get('tool_count'),'server_name':res.get('server_name'),
+          'server_version':res.get('server_version'),'protocol':res.get('protocol'),'variant':res.get('variant'),
+          'tools':res.get('tools'),'error':res.get('error')}   # token is never echoed back
+    if token_expired:safe['note']='token handle expired (server restarted) — re-save the token'
+    return {'data':safe}
 
 def _pf_port_free(port):
     try:s=_socket.socket();s.settimeout(0.3);r=s.connect_ex(('127.0.0.1',int(port)));s.close();return r!=0
