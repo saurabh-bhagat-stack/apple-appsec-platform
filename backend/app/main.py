@@ -238,7 +238,12 @@ with conn() as c:
 async def agent_run(aid:str):
     rid=uid('RUN');t=now()
     with conn() as c:
-        if not c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone():raise HTTPException(400,'no active targets')
+        active=c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone()
+        sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
+        cand=c.execute("SELECT 1 FROM hypotheses WHERE assessment_id=? AND target_id IS NULL AND status IN ('discovered','needs_work','unvalidated')",(aid,)).fetchone()
+        # start if there are confirmed URL targets, or an authorized artifact (scope confirmed) with static candidates to work
+        if not active and not (cand and sv and sv['scope_version']>=1):
+            raise HTTPException(400,'nothing to assess: confirm scope and run Deep Static Analysis (or confirm at least one active target)')
         c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PENTEST_LOOP','Autonomous Qwen assessment',t,t))
         gs=GraphState(assessment_id=aid,run_id=rid,phase='PLAN');c.execute('INSERT OR REPLACE INTO graph_states VALUES(?,?,?,?)',(rid,aid,gs.to_json(),now()))
     asyncio.create_task(agent_loop(aid,rid));return {'data':{'run_id':rid,'status':'running'}}
@@ -546,6 +551,7 @@ def archive_export(aid:str,include_raw:bool=False):
     if r.status!='ok':raise HTTPException(400,r.limitations)
     return FileResponse(out,media_type='application/zip',filename=out.name)
 
+@app.get('/api/assessments/{aid}/full-report')
 @app.post('/api/assessments/{aid}/full-report')
 def full_report(aid:str):
     with conn() as c:
@@ -748,7 +754,9 @@ def _upsert_hypothesis(aid,target,d,target_evidence,closed=False,default_hid=Non
 def _validate_open(aid):
     with conn() as c:
         rows=c.execute("SELECT * FROM hypotheses WHERE assessment_id=? AND status!='rejected'",(aid,)).fetchall()
-        scope=bool(c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone())
+        # in-scope is satisfied by a confirmed active URL target OR by an authorized artifact (scope confirmed, scope_version>=1)
+        sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
+        scope=bool(c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone()) or bool(sv and sv['scope_version']>=1)
         allev={x['id']:dict(x) for x in c.execute('SELECT * FROM evidence WHERE assessment_id=?',(aid,))}
         for r in rows:
             h=dict(r);h['facts']=json.loads(h['facts']) if h.get('facts') else {}

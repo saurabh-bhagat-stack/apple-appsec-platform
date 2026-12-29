@@ -205,3 +205,63 @@ def test_checkpoint_device_capture_resume_validates():
     hyp = {h['id']: h for h in c.get(f'/api/assessments/{aid}/hypotheses').json()['data']}
     assert hyp[cid]['status'] == 'validated', 'candidate validated after the captured evidence + gate facts'
     assert any(f['status'] == 'validated' for f in c.get(f'/api/assessments/{aid}/findings').json()['data'])
+
+
+def _static_only_assessment():
+    aid = c.post('/api/assessments', json={'name': 'StaticOnly', 'environment': 'uat',
+                 'model_name': 'qwen3-14b:40k', 'transport': {'mode': 'direct'}}).json()['data']['id']
+    rid = uid('RUN')
+    with conn() as cx:
+        cx.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)', (rid, aid, 'running', 'PENTEST_LOOP', 'test', now(), now()))
+    return aid, rid
+
+
+def _static_candidate(aid, klass='ATS_ARBITRARY_LOADS'):
+    import json
+    cid = uid('HYP')
+    with conn() as cx:
+        cx.execute("INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (cid, aid, klass, 'ATS allows cleartext loads', 'discovered', '', now(), now(),
+                    json.dumps({'required_evidence': ['capture a cleartext request'], 'source': 'static_analysis'}),
+                    '[]', None, 'medium', 'ATS allows cleartext loads'))
+    return cid
+
+
+def test_agent_run_guard_allows_authorized_static_only():
+    _register_dummy()
+    aid, _ = _static_only_assessment()
+    # nothing authorized yet -> rejected
+    assert c.post(f'/api/assessments/{aid}/agent-run').status_code == 400
+    # confirm scope (no targets) authorizes the artifact; a static candidate gives the loop work
+    assert c.put(f'/api/assessments/{aid}/scope', json={'targets': []}).status_code == 200
+    _static_candidate(aid)
+    r = c.post(f'/api/assessments/{aid}/agent-run')
+    assert r.status_code == 200, 'static-only assessment can start once scope is confirmed'
+    # the endpoint spawns a real background loop; cancel it so it cannot race later tests
+    c.post(f"/api/runs/{r.json()['data']['run_id']}/cancel")
+
+
+def test_static_candidate_validates_with_artifact_scope_no_target():
+    _register_dummy()
+    aid, rid = _static_only_assessment()
+    c.put(f'/api/assessments/{aid}/scope', json={'targets': []})   # authorize the artifact (scope_version -> 1)
+    cid = _static_candidate(aid)
+    # no URL targets exist: the loop goes straight to the candidate and the in-scope gate is met by artifact authorization
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime([
+        _rt('run_tool', tool_name='dummy_probe', typed_arguments={}),
+        _rt('update_hypothesis', typed_arguments={'hypothesis_id': cid, 'facts': {
+            'reproduction': 'steps', 'confirmed_impact': 'cleartext creds', 'realistic_attacker_path': 'on-path',
+            'client_reproducible': 'yes', 'impact': {'cross_user_data': True}}})])))
+    hyp = {h['id']: h for h in c.get(f'/api/assessments/{aid}/hypotheses').json()['data']}
+    assert hyp[cid]['status'] == 'validated', 'static candidate validates without any URL target when the artifact is in scope'
+    assert any(f['status'] == 'validated' for f in c.get(f'/api/assessments/{aid}/findings').json()['data'])
+
+
+def test_checkpoints_and_budget_endpoints_serve_ui():
+    _register_dummy()
+    aid, _ = _static_only_assessment()
+    assert c.get(f'/api/assessments/{aid}/checkpoints').json()['data'] == []
+    b = c.get(f'/api/assessments/{aid}/budgets').json()['data']
+    assert 'usage' in b and 'limits' in b and 'exhausted' in b
+    assert c.get(f'/api/assessments/{aid}/full-report').status_code == 200  # GET now serves the full PDF
