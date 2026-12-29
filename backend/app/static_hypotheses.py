@@ -27,6 +27,8 @@ CLASS_COVERAGE = {
     'OVERBROAD_ENTITLEMENT':    ('MASVS-PLATFORM', 'medium'),
     'DEBUGGABLE_BINARY':        ('MASVS-RESILIENCE', 'low'),
     'EMBEDDED_SECRET_MATERIAL': ('MASVS-CODE', 'medium'),
+    'DEV_PROVISIONING_PROFILE': ('MASVS-RESILIENCE', 'low'),
+    'FILE_SHARING_ENABLED':     ('MASVS-STORAGE', 'low'),
 }
 
 
@@ -82,6 +84,21 @@ def derive(results: dict[str, Any]) -> tuple[list[dict], list[dict]]:
             if schemes:
                 hypo('CUSTOM_URL_SCHEME', f'App registers custom URL scheme(s): {", ".join(map(str, schemes[:8]))}', eid,
                      ['confirm a sensitive action is reachable via the scheme without origin/user confirmation'], {'schemes': schemes})
+            if f.get('file_sharing_enabled') is True:
+                hypo('FILE_SHARING_ENABLED', 'UIFileSharingEnabled exposes the app Documents directory over iTunes/Finder', eid,
+                     ['confirm sensitive files are readable/writable via file sharing'], {'UIFileSharingEnabled': True})
+        elif base == 'provisioning':
+            for item in (f.get('items') or []):
+                if item.get('get_task_allow') is True:
+                    hypo('DEBUGGABLE_BINARY', f"Provisioning profile {item.get('path')} sets get-task-allow (debuggable)", eid,
+                         ['confirm the distributed build attaches to a debugger on a non-development device'], {'path': item.get('path')})
+                if item.get('provisions_all_devices') is not True and item.get('provisioned_device_count'):
+                    hypo('DEV_PROVISIONING_PROFILE', f"Development/ad-hoc provisioning profile shipped ({item.get('provisioned_device_count')} provisioned devices)", eid,
+                         ['confirm this is a production distribution, not an intended internal build'], {'path': item.get('path'), 'provisioned_devices': item.get('provisioned_device_count')})
+                kag = item.get('keychain_access_groups')
+                if any('*' in str(g) for g in (kag if isinstance(kag, list) else [kag] if kag else [])):
+                    hypo('OVERBROAD_ENTITLEMENT', f"Wildcard keychain-access-groups in provisioning profile {item.get('path')}", eid,
+                         ['confirm another app/group can read the shared keychain items'], {'path': item.get('path'), 'keychain_access_groups': kag})
         elif base == 'updaters':
             feed = f.get('feed_url')
             if feed and str(feed).lower().startswith('http://'):

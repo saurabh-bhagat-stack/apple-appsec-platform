@@ -11,7 +11,7 @@ def ios_info_plist(app:Path)->ToolResult:
     p=app/'Info.plist'
     if not p.exists():return ToolResult(status='error',limitations=['Info.plist missing'])
     try:
-        d=plistlib.loads(p.read_bytes());return ToolResult(facts={'bundle_id':d.get('CFBundleIdentifier'),'display_name':d.get('CFBundleDisplayName'),'platforms':d.get('CFBundleSupportedPlatforms'),'url_types':d.get('CFBundleURLTypes'),'ats':d.get('NSAppTransportSecurity'),'raw':d})
+        d=plistlib.loads(p.read_bytes());return ToolResult(facts={'bundle_id':d.get('CFBundleIdentifier'),'display_name':d.get('CFBundleDisplayName'),'platforms':d.get('CFBundleSupportedPlatforms'),'url_types':d.get('CFBundleURLTypes'),'ats':d.get('NSAppTransportSecurity'),'file_sharing_enabled':d.get('UIFileSharingEnabled'),'minimum_os_version':d.get('MinimumOSVersion'),'query_schemes':d.get('LSApplicationQueriesSchemes'),'raw':d})
     except Exception as e:return ToolResult(status='error',limitations=[str(e)])
 
 def mac_pkg_expand(pkg:Path,out:Path)->ToolResult:

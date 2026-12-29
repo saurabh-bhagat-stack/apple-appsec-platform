@@ -86,3 +86,15 @@ def test_url_scheme_entitlement_and_secret_candidates():
     assert classes == ['CUSTOM_URL_SCHEME', 'DEBUGGABLE_BINARY', 'EMBEDDED_SECRET_MATERIAL', 'OVERBROAD_ENTITLEMENT', 'OVERBROAD_ENTITLEMENT']
     assert all(h['status'] == 'discovered' for h in hyps)
     assert next(h for h in hyps if h['class'] == 'EMBEDDED_SECRET_MATERIAL')['severity'] == 'medium'
+
+
+def test_provisioning_and_file_sharing_candidates():
+    hyps, _ = derive({
+        'provisioning': ('E1', _res({'items': [{'path': 'embedded.mobileprovision', 'get_task_allow': True,
+                        'provisions_all_devices': False, 'provisioned_device_count': 3,
+                        'keychain_access_groups': ['T.*']}]})),
+        'ios_info_plist': ('E2', _res({'file_sharing_enabled': True})),
+    })
+    classes = sorted(h['class'] for h in hyps)
+    assert classes == ['DEBUGGABLE_BINARY', 'DEV_PROVISIONING_PROFILE', 'FILE_SHARING_ENABLED', 'OVERBROAD_ENTITLEMENT']
+    assert all(h['status'] == 'discovered' for h in hyps)

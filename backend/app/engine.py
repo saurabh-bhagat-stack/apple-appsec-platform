@@ -154,6 +154,7 @@ def deep_static_analysis(root:Path,evidence:Path)->dict[str,ToolResult]:
     from backend.app.update_analysis import detect_updaters
     from backend.app.entitlements import entitlements_scan
     from backend.app.secret_scan import secret_material_scan
+    from backend.app.provisioning import provisioning_profile
     out:dict[str,ToolResult]={}
     def guard(name,fn):
         try:out[name]=fn()
@@ -170,6 +171,7 @@ def deep_static_analysis(root:Path,evidence:Path)->dict[str,ToolResult]:
     guard('writable_paths',lambda:permission_inventory(root,evidence/'writable_paths.json'))
     guard('entitlements',lambda:entitlements_scan(root,evidence/'entitlements.json'))
     guard('embedded_secrets',lambda:secret_material_scan(root,evidence/'embedded_secrets.json'))
+    guard('provisioning',lambda:provisioning_profile(root,evidence/'provisioning.json'))
     if info:guard('usage_descriptions',lambda:usage_descriptions(info))
     if info and info.parent.suffix=='.app':guard('ios_info_plist',lambda:ios_info_plist(info.parent))
     if xcpriv:guard('privacy_manifest',lambda:privacy_manifest(xcpriv))

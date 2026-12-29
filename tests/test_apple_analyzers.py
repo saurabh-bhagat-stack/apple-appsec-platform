@@ -2,6 +2,7 @@ import tempfile, json, plistlib
 from pathlib import Path
 from backend.app.entitlements import entitlements_scan
 from backend.app.secret_scan import secret_material_scan
+from backend.app.provisioning import provisioning_profile
 
 
 def test_entitlements_scan_reads_wildcards():
@@ -23,3 +24,19 @@ def test_secret_material_scan_detects_high_signal_keys():
     paths = {i['path']: i['kinds'] for i in res.facts['items']}
     assert 'config.json' in paths and 'aws_access_key_id' in paths['config.json']
     assert 'logo.png' not in paths
+
+
+def test_provisioning_profile_parses_embedded_plist():
+    import plistlib
+    root = Path(tempfile.mkdtemp())
+    (root / 'Payload' / 'Demo.app').mkdir(parents=True)
+    plist = plistlib.dumps({'Name': 'Demo Dev', 'ProvisionsAllDevices': False,
+                            'ProvisionedDevices': ['dev1', 'dev2'], 'Entitlements': {'get-task-allow': True,
+                            'keychain-access-groups': ['TEAMID.*']}})
+    # wrap the plist in CMS-like noise, as a real embedded.mobileprovision does
+    blob = b'\x30\x82\x00\x00DER-NOISE' + plist + b'TRAILING-SIG'
+    (root / 'Payload' / 'Demo.app' / 'embedded.mobileprovision').write_bytes(blob)
+    res = provisioning_profile(root, root / 'out.json')
+    assert res.facts['profiles'] == 1
+    it = res.facts['items'][0]
+    assert it['get_task_allow'] is True and it['provisioned_device_count'] == 2 and it['provisions_all_devices'] is False

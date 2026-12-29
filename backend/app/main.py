@@ -715,6 +715,8 @@ from backend.app.entitlements import entitlements_scan
 from backend.app.secret_scan import secret_material_scan
 register(ToolDefinition('entitlements_scan','1.0','Scan .entitlements for over-broad grants'),entitlements_scan)
 register(ToolDefinition('embedded_secret_scan','1.0','Scan the tree for high-signal secret material'),secret_material_scan)
+from backend.app.provisioning import provisioning_profile
+register(ToolDefinition('provisioning_profile','1.0','Parse embedded.mobileprovision metadata'),provisioning_profile)
 
 
 from backend.app.state_machine import validate_state
