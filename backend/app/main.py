@@ -396,6 +396,10 @@ from backend.app.device import locate_ios_containers,filesystem_snapshot,compare
 from backend.app.macos import persistence_graph,permission_inventory
 register(ToolDefinition('hermes_detect','1.0','Detect Hermes/HBC bundle'),detect_hbc)
 register(ToolDefinition('hermes_find_toolchain','1.0','Find cached hbcdump toolchain'),find_hbcdump)
+from backend.app.ios_dynamic import frida_enumerate_apps,frida_run_script,frida_recipe
+register(ToolDefinition('frida_enumerate_apps','1.0','List installed apps via Frida (device)',False,False,'device_mobile','read_only'),frida_enumerate_apps)
+register(ToolDefinition('frida_run_script','1.0','Run an instrumentation script via Frida (device)',False,False,'device_mobile','non_idempotent_mutation'),frida_run_script)
+register(ToolDefinition('frida_recipe','1.0','Run a baseline Frida recipe: keychain_dump/nsuserdefaults_dump/ssl_unpin/jb_bypass',False,False,'device_mobile','non_idempotent_mutation'),frida_recipe)
 register(ToolDefinition('ios_locate_containers','1.0','Locate iOS containers',False,False,'device_mobile'),locate_ios_containers)
 register(ToolDefinition('ios_filesystem_snapshot','1.0','Capture iOS filesystem manifest',False,False,'device_mobile'),filesystem_snapshot)
 register(ToolDefinition('snapshot_compare','1.0','Compare state manifests'),compare_manifests)
