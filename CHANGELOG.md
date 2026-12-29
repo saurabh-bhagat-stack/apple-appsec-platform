@@ -1,4 +1,6 @@
 # Changelog
+## 0.37.2
+- UI polish after the card fix: removed the over-tightening of card paragraphs (the Connectors card had become cramped) while keeping dashboard cards compact; the long assessment tab bar now wraps onto multiple lines instead of overflowing on narrower windows.
 ## 0.37.1
 - UI fixes: dashboard/overview/connector cards no longer show a large empty gap (the flex-column card rule stopped h3/p margins from collapsing and the blanket margin-top:auto pushed the status pill and button to the bottom). Equal-height + bottom-aligned buttons are now scoped to the Models grid only, where they belong. Switching assessment tabs now shows a brief 'Loading…' placeholder instead of the previous tab's stale content while the next tab fetches (noticeable on Readiness, whose preflight shells out to the model check).
 ## 0.37.0
