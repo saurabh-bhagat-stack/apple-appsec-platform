@@ -20,6 +20,7 @@ class GraphState:
     human_checkpoint_id:str|None=None
     status:str='running'
     last_error:dict|None=None
+    usage:dict|None=None
     def to_json(self):return json.dumps(asdict(self))
     @classmethod
     def from_json(cls,s):return cls(**json.loads(s))

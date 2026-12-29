@@ -415,7 +415,8 @@ from backend.app.budgets import Budget,Usage,check
 with conn() as c:
     for sql in [
       "CREATE TABLE IF NOT EXISTS graph_states(run_id TEXT PRIMARY KEY,assessment_id TEXT,state_json TEXT,updated_at TEXT)",
-      "CREATE TABLE IF NOT EXISTS request_templates(id TEXT PRIMARY KEY,assessment_id TEXT,method TEXT,url TEXT,headers TEXT,body TEXT,secret_handles TEXT,created_at TEXT)"]:
+      "CREATE TABLE IF NOT EXISTS request_templates(id TEXT PRIMARY KEY,assessment_id TEXT,method TEXT,url TEXT,headers TEXT,body TEXT,secret_handles TEXT,created_at TEXT)",
+      "CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY,assessment_id TEXT,run_id TEXT,hypothesis_id TEXT,kind TEXT,title TEXT,instructions TEXT,status TEXT,created_at TEXT,updated_at TEXT)"]:
         c.execute(sql)
 
 class RawRequestImport(BaseModel):
@@ -451,7 +452,11 @@ def graph_transition(rid:str,event:str):
 
 @app.get('/api/assessments/{aid}/budgets')
 def assessment_budgets(aid:str):
-    return {'data':{'limits':Budget().__dict__,'usage':Usage().__dict__,'exhausted':check(Budget(),Usage())}}
+    with conn() as c:row=c.execute('SELECT state_json FROM graph_states WHERE assessment_id=? ORDER BY updated_at DESC LIMIT 1',(aid,)).fetchone()
+    u=(json.loads(row['state_json']).get('usage') if row else None) or {}
+    usage=Usage(**{k:u.get(k,0) for k in Usage().__dict__})
+    b=Budget()
+    return {'data':{'limits':b.__dict__,'usage':usage.__dict__,'exhausted':check(b,usage)}}
 
 
 from backend.app.api_testing import parameter_probe,graphql_operations,PAYLOADS
@@ -608,7 +613,30 @@ class CheckpointRequest(BaseModel):
 @app.post('/api/assessments/{aid}/checkpoints')
 def create_checkpoint(aid:str,x:CheckpointRequest):
     cp=ios_login_checkpoint(x.display_name) if x.kind=='ios_login' else mac_install_checkpoint(x.display_name)
+    with conn() as c:c.execute('INSERT INTO checkpoints(id,assessment_id,run_id,hypothesis_id,kind,title,instructions,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',(cp['id'],aid,None,None,cp['kind'],cp['title'],json.dumps({'steps':cp.get('steps'),'captures':cp.get('captures'),'secret_required':cp.get('secret_required')}),'waiting',now(),now()))
     emit(aid,'checkpoint.required',cp['title'],cp);return {'data':cp}
+
+@app.get('/api/assessments/{aid}/checkpoints')
+def list_checkpoints(aid:str):
+    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM checkpoints WHERE assessment_id=? ORDER BY created_at DESC',(aid,))]}
+
+@app.post('/api/assessments/{aid}/checkpoints/{cpid}/evidence')
+async def checkpoint_evidence(aid:str,cpid:str,file:UploadFile=File(...)):
+    with conn() as c:cp=c.execute('SELECT * FROM checkpoints WHERE id=? AND assessment_id=?',(cpid,aid)).fetchone()
+    if not cp:raise HTTPException(404,'checkpoint not found')
+    safe=Path(file.filename or 'capture.bin').name; dst=ASSESS/aid/'evidence'/'raw'/f'{uid("CAP")}_{safe}';dst.parent.mkdir(parents=True,exist_ok=True)
+    with open(dst,'wb') as f:
+        while b:=await file.read(1024*1024):f.write(b)
+    eid=uid('EV');hid=cp['hypothesis_id']
+    with conn() as c:
+        c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,'device-capture',f'Device/runtime capture for checkpoint {cpid}: {safe}',str(dst),sha256(dst),now()))
+        if hid:  # link the human-captured evidence to the hypothesis the checkpoint was raised for
+            row=c.execute('SELECT evidence_ids FROM hypotheses WHERE id=?',(hid,)).fetchone()
+            ev=sorted(set(json.loads(row['evidence_ids']) if row and row['evidence_ids'] else [])|{eid})
+            c.execute('UPDATE hypotheses SET evidence_ids=?,status=?,updated_at=? WHERE id=?',(json.dumps(ev),'needs_work',now(),hid))
+        c.execute('UPDATE checkpoints SET status=?,updated_at=? WHERE id=?',('satisfied',now(),cpid))
+    emit(aid,'checkpoint.satisfied',f'Checkpoint {cpid} satisfied with captured evidence',{'checkpoint_id':cpid,'evidence_id':eid,'hypothesis_id':hid})
+    return {'data':{'evidence_id':eid,'checkpoint_id':cpid,'hypothesis_id':hid,'satisfied':True,'resume_hint':'POST /api/runs/{run_id}/resume to continue validation'}}
 
 
 from backend.app.package_analysis import installer_script_scan,launch_plist_graph
@@ -761,19 +789,32 @@ async def agent_loop_core(aid,rid,runtime):
     state=GraphState.from_json(srow['state_json']) if srow else GraphState(assessment_id=aid,run_id=rid,phase='PLAN')
     state.completed_tool_fingerprints=state.completed_tool_fingerprints or []
     cap=getattr(getattr(runtime,'budget',None),'max_attempts_per_hypothesis',25)
+    state.status='running'
+    _ru=getattr(runtime,'usage',None)
+    if _ru is not None and state.usage:                              # resume with the budget already spent this assessment
+        for k,v in state.usage.items():
+            if hasattr(_ru,k):setattr(_ru,k,v)
     def _persist():
+        u=getattr(runtime,'usage',None)
+        if u is not None:state.usage={k:getattr(u,k) for k in vars(u)} # persist budget usage with the graph state
         with conn() as c:c.execute('INSERT OR REPLACE INTO graph_states VALUES(?,?,?,?)',(rid,aid,state.to_json(),now()))
-    def _checkpoint(reason,extra=None):
-        state.status='paused';state.human_checkpoint_id=f'CHK-{uuid.uuid4()}';state.phase='WAIT_SCOPE';_persist()
+    def _checkpoint(reason,work=None,extra=None):
+        cpid=uid('CHK');hid=(work or {}).get('default_hid');req=None
+        if hid:
+            with conn() as c:hr=c.execute('SELECT facts FROM hypotheses WHERE id=?',(hid,)).fetchone()
+            req=(json.loads(hr['facts']).get('required_evidence') if hr and hr['facts'] else None)
+        instr=json.dumps({'reason':reason,'required_evidence':req,'work':(work or {}).get('label'),**(extra or {})})
+        with conn() as c:c.execute('INSERT INTO checkpoints(id,assessment_id,run_id,hypothesis_id,kind,title,instructions,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',(cpid,aid,rid,hid,'agent',reason,instr,'waiting',now(),now()))
+        state.status='paused';state.human_checkpoint_id=cpid;state.phase='WAIT_SCOPE';_persist()
         with conn() as c:c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('paused',now(),rid))
-        emit(aid,'checkpoint.required',reason,{**(extra or {}),'run_id':rid})
+        emit(aid,'checkpoint.required',reason,{'checkpoint_id':cpid,'hypothesis_id':hid,'required_evidence':req,'run_id':rid})
     async def _apply(d,work,evidence_list):
         """Execute one decision. Returns 'return' (stop the whole run), 'finish' (next work item), or 'continue'."""
         if d.action=='human_checkpoint':
-            _checkpoint(d.objective or 'Human checkpoint requested',{'work':work.get('label')});return 'return'
+            _checkpoint(d.objective or 'Human checkpoint requested',work);return 'return'
         if d.action=='run_tool':
             if d.side_effect_class not in capabilities.allowed_side_effects(profile):
-                _checkpoint(f'{d.side_effect_class} action requires confirmation',{'tool':d.tool_name});return 'return'
+                _checkpoint(f'{d.side_effect_class} action requires confirmation',work,{'tool':d.tool_name});return 'return'
             if not capabilities.tool_permitted(d.tool_name or '',work['target']['kind'],profile):
                 emit(aid,'error',f'Tool not permitted by profile: {d.tool_name}',{'profile':profile})
             else:
@@ -784,7 +825,9 @@ async def agent_loop_core(aid,rid,runtime):
                     emit(aid,'evidence.created',f'{d.tool_name} completed',{'evidence_id':eid,'fingerprint':res['fingerprint']})
                     evidence_list.append(eid);state.completed_tool_fingerprints.append(res['fingerprint'])
                     u=getattr(runtime,'usage',None)
-                    if u:u.tool_attempts=getattr(u,'tool_attempts',0)+1
+                    if u:
+                        u.tool_attempts=getattr(u,'tool_attempts',0)+1
+                        if tool_schemas.is_network_tool(d.tool_name):u.network_requests=getattr(u,'network_requests',0)+1
                 except (ExecutionError,TypeError,KeyError,Exception) as e:
                     emit(aid,'error',f'Tool {d.tool_name} failed',{'error':str(e)})
             state.phase='OBSERVE';_persist();return 'continue'
@@ -799,6 +842,9 @@ async def agent_loop_core(aid,rid,runtime):
         while attempts<cap:
             attempts+=1
             if _run_status(rid) in ('paused','cancelled'):_persist();return 'return'
+            _u=getattr(runtime,'usage',None)
+            if _u is not None and check(getattr(runtime,'budget',None) or Budget(),_u):   # per-assessment budget stops the run
+                emit(aid,'run.state','Budget exhausted',{'usage':{k:getattr(_u,k) for k in vars(_u)}});_persist();return 'halt'
             with conn() as c:ctx=ctx_builder(c)
             step=await runtime.next(ctx)
             if step.get('status')!='decision':

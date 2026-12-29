@@ -141,3 +141,67 @@ def test_loop_works_static_candidate_to_validated_finding():
     assert hyp[cid]['class'] == 'ATS_ARBITRARY_LOADS', 'class preserved across update'
     finds = c.get(f'/api/assessments/{aid}/findings').json()['data']
     assert any(f['title'] == 'ATS allows cleartext loads' and f['status'] == 'validated' for f in finds)
+
+
+def _rt(action, **kw):
+    d = {'objective': 'o', 'evidence_interpretation': '', 'action': action, 'side_effect_class': 'read_only', 'concise_reason': action}
+    d.update(kw);return d
+
+
+def test_budget_usage_persisted_and_restored():
+    _register_dummy()
+    aid, tid, rid = _new_assessment_with_active_target()
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime([
+        _rt('run_tool', tool_name='dummy_probe', typed_arguments={}), _rt('finish_phase')])))
+    b = c.get(f'/api/assessments/{aid}/budgets').json()['data']
+    assert b['usage']['tool_attempts'] >= 1, 'usage persisted with the graph state'
+    # a fresh runtime resuming the same run inherits the spent budget
+    rt2 = StubRuntime([_rt('finish_phase')])
+    asyncio.run(agent_loop_core(aid, rid, rt2))
+    assert rt2.usage.tool_attempts >= 1, 'budget restored on resume'
+
+
+def test_budget_enforced_stops_loop():
+    _register_dummy()
+    aid, tid, rid = _new_assessment_with_active_target()
+    rt = StubRuntime([_rt('run_tool', tool_name='dummy_probe', typed_arguments={})] * 5)
+    rt.budget.max_tool_attempts = 1
+    asyncio.run(agent_loop_core(aid, rid, rt))
+    assert rt.usage.tool_attempts == 1, 'loop halts once the tool-attempt budget is spent'
+
+
+def test_checkpoint_device_capture_resume_validates():
+    import json
+    _register_dummy()
+    aid, tid, rid = _new_assessment_with_active_target()
+    cid = uid('HYP')
+    with conn() as cx:
+        cx.execute("INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (cid, aid, 'INSECURE_LOCAL_STORAGE', 'auth token stored in plist', 'discovered', '', now(), now(),
+                    json.dumps({'required_evidence': ['pull the app container off a device'], 'source': 'static_analysis'}),
+                    '[]', None, 'low', 'auth token stored in plist'))
+    # the model needs a device, so it raises a checkpoint on the candidate
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime([
+        _rt('finish_phase'), _rt('human_checkpoint', objective='capture the app data container from a jailbroken device')])))
+    cps = c.get(f'/api/assessments/{aid}/checkpoints').json()['data']
+    assert len(cps) == 1 and cps[0]['status'] == 'waiting' and cps[0]['hypothesis_id'] == cid
+
+    # a human captures the evidence on the authorized device and uploads it
+    up = c.post(f'/api/assessments/{aid}/checkpoints/{cps[0]["id"]}/evidence',
+                files={'file': ('container.tar', b'RAWDEVICEBYTES', 'application/octet-stream')})
+    assert up.status_code == 200 and up.json()['data']['satisfied'] and up.json()['data']['hypothesis_id'] == cid
+    cps2 = {x['id']: x for x in c.get(f'/api/assessments/{aid}/checkpoints').json()['data']}
+    assert cps2[cps[0]['id']]['status'] == 'satisfied'
+
+    # resume: the candidate now carries the device capture, so the model can close the gates
+    with conn() as cx:
+        cx.execute("UPDATE runs SET status='running' WHERE id=?", (rid,))
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime([
+        _rt('finish_phase'),
+        _rt('update_hypothesis', typed_arguments={'hypothesis_id': cid, 'facts': {
+            'reproduction': 'pull container, read plist', 'confirmed_impact': 'session token recovered at rest',
+            'realistic_attacker_path': 'device theft', 'client_reproducible': 'yes', 'impact': {'account_takeover': True}}})])))
+    hyp = {h['id']: h for h in c.get(f'/api/assessments/{aid}/hypotheses').json()['data']}
+    assert hyp[cid]['status'] == 'validated', 'candidate validated after the captured evidence + gate facts'
+    assert any(f['status'] == 'validated' for f in c.get(f'/api/assessments/{aid}/findings').json()['data'])
