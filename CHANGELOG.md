@@ -1,4 +1,9 @@
 # Changelog
+## 0.30.0
+- Default data dir is now `./data` alongside the app (git-ignored), not `~/Library/Application Support` — keeps assessments/evidence/DB with the application. Still overridable via `APPLE_APPSEC_DATA`.
+- Models view reworked: a **provider dropdown** (Ollama + MLX, extensible via `providers.py`), model **cards** per provider, and **set-a-default** that persists (`app_config`). New endpoints: GET `/api/providers`, GET `/api/models?provider=`, GET `/api/config`, PUT `/api/config/default-model`. Ollama is runnable; MLX is listing-only until its inference adapter is wired (shown honestly, Set-default disabled).
+- Run model selection moved OUT of New Assessment into the Models menu: new assessments use the configured default (assessments now store provider too). New Assessment shows which default will be used.
+- Renamed 'Mission' → 'Activity' (tab) / 'Assessment details' (form) / 'Run activity'; 'Run Qwen Assessment' → 'Run Assessment'. Cache-busted app.js/styles.css (`?v=3`) so UI updates like the Connectors tab are picked up without a hard refresh. 123 tests pass.
 ## 0.29.0
 - Stage 1: MCP connector registry + **Connectors** UI view. Register external MCP servers (name/URL/bearer token/enabled), test the connection, enable/disable, and remove — so the platform's own agent (not just an external client) can reach tools like Burp. Tokens are held in the in-memory secret vault only (never persisted, never returned to the UI, never logged); re-enter after a restart.
 - New generic MCP client (`mcp_client.py`, httpx) that auto-detects dialect: the standard Streamable-HTTP *initialize* handshake AND Burp Suite Pro's non-standard built-in MCP (no initialize; `Mcp-Method` header + handshake fields inside `params._meta`), negotiating the protocol version from the server's advertised list. Verified live against Burp's built-in MCP (24 tools: scan/send/intruder/scope/collaborator/...).

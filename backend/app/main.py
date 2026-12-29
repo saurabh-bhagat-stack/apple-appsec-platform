@@ -12,7 +12,7 @@ from backend.app import capabilities
 from backend.app.redaction import redact_text
 
 ROOT=Path(__file__).resolve().parents[2]
-DATA=Path(os.getenv('APPLE_APPSEC_DATA', Path.home()/"Library/Application Support/AppleAppSec"))
+DATA=Path(os.getenv('APPLE_APPSEC_DATA', ROOT/'data'))   # default: alongside the app, not in ~/Library
 DB=DATA/'app.db'; ASSESS=DATA/'assessments'; EVENTS: dict[str, asyncio.Queue]={}
 DATA.mkdir(parents=True, exist_ok=True); ASSESS.mkdir(parents=True, exist_ok=True)
 
@@ -36,6 +36,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS hypotheses(id TEXT PRIMARY KEY,assessment_id TEXT,class TEXT,claim TEXT,status TEXT,reason TEXT,created_at TEXT,updated_at TEXT);
         CREATE TABLE IF NOT EXISTS findings(id TEXT PRIMARY KEY,assessment_id TEXT,title TEXT,severity TEXT,status TEXT,description TEXT,evidence_ids TEXT,created_at TEXT);
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,assessment_id TEXT,type TEXT,summary TEXT,payload TEXT,created_at TEXT);
+        CREATE TABLE IF NOT EXISTS app_config(key TEXT PRIMARY KEY,value TEXT);
         ''')
 init_db()
 
@@ -44,6 +45,7 @@ def _ensure_col(c,table,col,decl):
         c.execute(f'ALTER TABLE {table} ADD COLUMN {col} {decl}')
 with conn() as c:
     _ensure_col(c,'assessments','capability_profile',"TEXT DEFAULT 'internal_disposable_uat'")
+    _ensure_col(c,'assessments','provider',"TEXT DEFAULT 'ollama'")   # which model provider the run uses
     for _col in ('facts','evidence_ids','target_id','severity','title'):
         _ensure_col(c,'hypotheses',_col,'TEXT')
 
@@ -69,7 +71,7 @@ def detect_type(name):
     return 'file','unknown'
 
 class AssessmentCreate(BaseModel):
-    name:str=Field(min_length=1,max_length=120); environment:Literal['production','uat','staging','integration','sandbox','unknown']='unknown'; model_name:str='qwen3-14b:40k'; transport:dict[str,Any]={'mode':'direct'}
+    name:str=Field(min_length=1,max_length=120); environment:Literal['production','uat','staging','integration','sandbox','unknown']='unknown'; model_name:str=''; provider:str=''; transport:dict[str,Any]={'mode':'direct'}
 class ScopeDecision(BaseModel): target_id:str; decision:Literal['active','passive_only','excluded']
 class ScopeConfirm(BaseModel): targets:list[ScopeDecision]; capability_profile:str='internal_disposable_uat'
 class HttpProbe(BaseModel): target_id:str; method:str='GET'; path:str=''; headers:dict[str,str]={}; body:Any=None
@@ -85,16 +87,46 @@ def health():
     except: pass
     return {'status':'ok','data_dir':str(DATA),'database':str(DB),'ollama':ollama,'tools':tools}
 
+from backend.app import providers as _providers
+DEFAULT_MODEL_FALLBACK='qwen3-14b:40k'
+def cfg_get(key,default=None):
+    with conn() as c:r=c.execute('SELECT value FROM app_config WHERE key=?',(key,)).fetchone()
+    return r['value'] if r else default
+def cfg_set(key,value):
+    with conn() as c:c.execute('INSERT OR REPLACE INTO app_config(key,value) VALUES(?,?)',(key,value))
+def default_model(): return cfg_get('default_model',DEFAULT_MODEL_FALLBACK)
+def default_provider(): return cfg_get('default_provider','ollama')
+
+@app.get('/api/providers')
+def list_model_providers():
+    return {'data':_providers.list_providers()}
+
 @app.get('/api/models')
-def models():
-    try:
-        with urlopen(os.getenv('OLLAMA_URL','http://127.0.0.1:11434')+'/api/tags',timeout=5) as r:return json.load(r)
-    except Exception as e:return {'models':[],'error':str(e)}
+def models(provider:str=''):
+    pname=provider or default_provider()
+    p=_providers.get(pname)
+    if not p:raise HTTPException(404,f'unknown provider {pname!r}')
+    return {'data':{'provider':pname,'label':p.label,'runnable':p.runnable,'available':p.available(),'models':p.list_models()}}
+
+@app.get('/api/config')
+def get_config():
+    return {'data':{'default_provider':default_provider(),'default_model':default_model()}}
+
+class DefaultModel(BaseModel):
+    provider:str; model:str
+@app.put('/api/config/default-model')
+def set_default_model(x:DefaultModel):
+    p=_providers.get(x.provider)
+    if not p:raise HTTPException(404,f'unknown provider {x.provider!r}')
+    if not x.model.strip():raise HTTPException(400,'model is required')
+    cfg_set('default_provider',x.provider); cfg_set('default_model',x.model.strip())
+    return {'data':{'default_provider':x.provider,'default_model':x.model.strip()}}
 
 @app.post('/api/assessments')
 def create_assessment(x:AssessmentCreate):
     aid=uid('ASM'); t=now(); transport=json.dumps(x.transport)
-    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,transport,created_at,updated_at,scope_version) VALUES(?,?,?,?,?,?,?,?,0)',(aid,x.name,x.environment,'draft',x.model_name,transport,t,t))
+    model=x.model_name.strip() or default_model(); prov=x.provider.strip() or default_provider()
+    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,provider,transport,created_at,updated_at,scope_version) VALUES(?,?,?,?,?,?,?,?,?,0)',(aid,x.name,x.environment,'draft',model,prov,transport,t,t))
     (ASSESS/aid/'inputs').mkdir(parents=True); (ASSESS/aid/'evidence'/'raw').mkdir(parents=True); (ASSESS/aid/'evidence'/'redacted').mkdir(parents=True); (ASSESS/aid/'workspace').mkdir(parents=True)
     emit(aid,'assessment.created','Assessment created')
     with conn() as c:r=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()

@@ -100,9 +100,11 @@ Configuration (`.env.example`):
 
 - `OLLAMA_URL` — default `http://127.0.0.1:11434`
 - `APPLE_APPSEC_DATA` — where assessments, evidence and the SQLite DB live (default
-  `~/Library/Application Support/AppleAppSec`)
+  `./data` alongside the app; git-ignored)
 
-The assessment model name is chosen per assessment in the UI (default `qwen3-14b:40k`).
+The model used for runs is chosen under **Models** (provider + model; set one as the default). New
+assessments use that default. Providers: Ollama (runnable) and MLX (listing only until its inference
+adapter is wired). Default model `qwen3-14b:40k`.
 
 ## Using it
 
