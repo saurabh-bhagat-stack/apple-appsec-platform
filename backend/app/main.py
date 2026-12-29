@@ -520,7 +520,7 @@ def validate_all(aid:str):
 
 
 from backend.app.hermes import detect_hbc,find_hbcdump,hbc_strings
-from backend.app.device import locate_ios_containers,filesystem_snapshot,compare_manifests
+from backend.app.device import locate_ios_containers,filesystem_snapshot,compare_manifests,read_storage_item,storage_inventory
 from backend.app.macos import persistence_graph,permission_inventory
 register(ToolDefinition('hermes_detect','1.0','Detect Hermes/HBC bundle'),detect_hbc)
 register(ToolDefinition('hermes_find_toolchain','1.0','Find cached hbcdump toolchain'),find_hbcdump)
@@ -530,6 +530,8 @@ register(ToolDefinition('frida_run_script','1.0','Run an instrumentation script 
 register(ToolDefinition('frida_recipe','1.0','Run a baseline Frida recipe: keychain_dump/nsuserdefaults_dump/ssl_unpin/jb_bypass',False,False,'device_mobile','non_idempotent_mutation'),frida_recipe)
 register(ToolDefinition('ios_locate_containers','1.0','Locate iOS containers',False,False,'device_mobile'),locate_ios_containers)
 register(ToolDefinition('ios_filesystem_snapshot','1.0','Capture iOS filesystem manifest',False,False,'device_mobile'),filesystem_snapshot)
+register(ToolDefinition('ios_storage_inventory','1.0','Enumerate the app Data container and scan readable files for sensitive data (device)',False,False,'device_mobile','read_only'),storage_inventory)
+register(ToolDefinition('ios_read_storage_item','1.0','Read one file from the app Data container and scan it for sensitive data (device)',False,False,'device_mobile','read_only'),read_storage_item)
 register(ToolDefinition('snapshot_compare','1.0','Compare state manifests'),compare_manifests)
 register(ToolDefinition('mac_persistence_graph','1.0','Analyze macOS persistence graph'),persistence_graph)
 register(ToolDefinition('mac_permission_inventory','1.0','Inventory writable macOS paths'),permission_inventory)
@@ -1170,12 +1172,46 @@ def runtime_state(aid:str,x:StateRequest):
 # --- autonomous multi-phase agent loop (budgeted, hypothesis-driven, scope-enforced) ---
 from backend.app import tool_schemas
 
-def resolve_args(d,target,transport):
+from backend.app.frida_engine import DeviceSession,RealFridaEngine
+
+def _device_session(aid):
+    """Build a server-owned DeviceSession from the assessment's registered device (host/user/bundle +
+    vault password). Returns None when no device is registered or the credential has expired. The
+    password is read from the vault here and never passed through the model."""
+    with conn() as c:d=c.execute('SELECT host,ssh_user,secret_handle,bundle_id FROM devices WHERE assessment_id=?',(aid,)).fetchone()
+    if not d:return None
+    try:pw=VAULT.get(d['secret_handle'])
+    except Exception:return None
+    return DeviceSession(host=d['host'],user=d['ssh_user'],password=pw,bundle_id=d['bundle_id'],jb_prefix='/var/jb',transport='usb')
+
+def _build_device_args(name,model_args,aid):
+    """Validate the model's args for a device tool, then inject the SERVER-OWNED connection params
+    (Frida engine / SSH host+user+password / bundle id / evidence out-path) from the registered device."""
+    margs=tool_schemas.build_device_model_args(name,model_args)
+    sess=_device_session(aid) if aid else None
+    if sess is None:
+        raise ExecutionError('no authorized device registered for this assessment — register a device (POST /device) before running a device tool')
+    inject={}
+    if name in ('frida_enumerate_apps','frida_recipe','frida_run_script'):
+        inject['engine']=RealFridaEngine(sess)
+        if name!='frida_enumerate_apps':
+            if not sess.bundle_id:raise ExecutionError('device bundle_id unknown; set it when registering the device')
+            margs.setdefault('target',sess.bundle_id)
+    if name in ('ios_locate_containers','ios_filesystem_snapshot','ios_read_storage_item','ios_storage_inventory'):
+        inject.update({'host':sess.host,'user':sess.user,'password':sess.password})
+    if name in ('ios_locate_containers','ios_read_storage_item','ios_storage_inventory'):
+        inject['bundle_id']=sess.bundle_id
+    if name in ('ios_filesystem_snapshot','ios_read_storage_item','ios_storage_inventory'):
+        p=ASSESS/aid/'evidence'/'raw'/f'{uid("DEV")}.json';p.parent.mkdir(parents=True,exist_ok=True);inject['out']=p
+    return {**margs,**inject}
+
+def resolve_args(d,target,transport,aid=None):
     """Build the tool's kwargs from the model's typed_arguments.
     SECRET-* handles are swapped for their vault values first. For network tools the
     per-tool schema validates the model's args and then injects server-owned connection
-    params (url/proxy/verify), so the model can never escape the confirmed target host
-    or pass a kwarg the tool does not accept."""
+    params (url/proxy/verify); for device tools the schema validates the model's args and
+    then injects the server-owned device session (engine/host/user/password/out), so the
+    model can never escape the confirmed target host/device or pass a kwarg the tool rejects."""
     args=dict(d.typed_arguments or {})
     for k,v in list(args.items()):
         if isinstance(v,str) and v.startswith('SECRET-'):
@@ -1184,6 +1220,8 @@ def resolve_args(d,target,transport):
     name=d.tool_name or ''
     if tool_schemas.is_network_tool(name):
         return tool_schemas.build_network_args(name,args,target,transport)
+    if tool_schemas.is_device_tool(name):
+        return _build_device_args(name,args,aid)
     return args
 
 _MCP_CALL_ARGSPEC={'server':{'type':'str','required':True},'tool':{'type':'str','required':True},'arguments':{'type':'dict','required':False,'default':{}}}
@@ -1260,8 +1298,21 @@ def _validate_open(aid):
             status,gates=evaluate_hypothesis(h,ev,scope)
             c.execute('UPDATE hypotheses SET status=?,reason=?,updated_at=? WHERE id=?',(status,'; '.join(f'{g.gate}:{g.reason}' for g in gates),now(),h['id']))
 
+def _resolve_satisfied_checkpoints(aid):
+    """Mark any 'waiting' checkpoint satisfied once the agent has itself validated (or rejected) the
+    hypothesis it was raised for — e.g. a device tool produced the evidence the checkpoint asked a human
+    to capture. Returns the number resolved."""
+    with conn() as c:
+        done=[r['id'] for r in c.execute("SELECT id FROM hypotheses WHERE assessment_id=? AND status IN ('validated','rejected')",(aid,))]
+        if not done:return 0
+        q=','.join('?'*len(done))
+        cur=c.execute(f"UPDATE checkpoints SET status='satisfied',updated_at=? WHERE assessment_id=? AND status='waiting' AND hypothesis_id IN ({q})",(now(),aid,*done))
+        return cur.rowcount or 0
+
 def finalize(aid,rid,state):
-    paused=bool(_raise_device_checkpoints(aid,rid))                  # open device-bound leads -> checkpoints (every exit path)
+    n=_resolve_satisfied_checkpoints(aid)                            # device-validated leads close their own checkpoints
+    if n:emit(aid,'checkpoint.satisfied',f'{n} checkpoint(s) auto-resolved by on-device evidence',{'count':n})
+    paused=bool(_raise_device_checkpoints(aid,rid))                  # remaining device-bound leads -> checkpoints (every exit path)
     with conn() as c:
         seed_coverage(c,aid)                                         # COVERAGE_REVIEW
         rows=c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,)).fetchall()
@@ -1328,7 +1379,7 @@ async def agent_loop_core(aid,rid,runtime):
                 emit(aid,'error',f'Tool not permitted by profile: {d.tool_name}',{'profile':profile})
             else:
                 try:
-                    args=resolve_args(d,work['target'],transport);res=await invoke_registered_tool(d.tool_name,args,allowed_scope=True)
+                    args=resolve_args(d,work['target'],transport,aid);res=await invoke_registered_tool(d.tool_name,args,allowed_scope=True)
                     path=ASSESS/aid/'evidence'/'raw'/f'{uid("TOOL")}.json';path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(res,indent=2,default=str));eid=uid('EV')
                     with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'tool-{d.tool_name}',redact_text(f"{d.tool_name} on {work['target']['host']}"),str(path),sha256(path),now()))
                     emit(aid,'evidence.created',f'{d.tool_name} completed',{'evidence_id':eid,'fingerprint':res['fingerprint']})
