@@ -69,3 +69,39 @@ def test_running_guard():
         c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',
                   (main.uid('RUN'), aid, 'running', 'PENTEST_LOOP', 'x', main.now(), main.now()))
     assert _run_full(aid)['status'] == 'running'
+
+
+def test_preauthorize_sets_scope_up_front():
+    aid = client.post('/api/assessments', json={
+        'name': 'pre', 'environment': 'uat',
+        'capability_profile': 'authorized_external_mcp',
+        'preauthorize': True, 'scope_hosts': ['api.acme.com']}).json()['data']['id']
+    a = client.get(f'/api/assessments/{aid}').json()['data']
+    assert a['capability_profile'] == 'authorized_external_mcp'
+    assert a['status'] == 'ready' and a['scope_version'] == 1
+
+def test_preauthorized_runs_without_scope_stop(monkeypatch):
+    _no_spawn(monkeypatch)
+    aid = client.post('/api/assessments', json={
+        'name': 'pre2', 'environment': 'uat',
+        'capability_profile': 'authorized_full_runtime', 'preauthorize': True}).json()['data']['id']
+    _artifact(aid); _passive_run(aid); _candidate(aid)          # static done, pre-authorized at creation
+    assert _run_full(aid)['status'] == 'started'                 # NOT needs_scope
+
+def test_not_preauthorized_still_gates():
+    aid = client.post('/api/assessments', json={'name': 'nopre', 'environment': 'uat'}).json()['data']['id']
+    _artifact(aid); _passive_run(aid); _candidate(aid)          # static done, NOT pre-authorized
+    assert _run_full(aid)['status'] == 'needs_scope'             # gate preserved for the non-preauthorized path
+
+def test_auto_scope_applies_host_allowlist():
+    aid = client.post('/api/assessments', json={
+        'name': 'as', 'environment': 'uat', 'preauthorize': True,
+        'scope_hosts': ['api.acme.com']}).json()['data']['id']
+    with main.conn() as c:
+        for host in ('api.acme.com', 'www.acme.com', 'evil.test'):
+            c.execute('INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source) VALUES(?,?,?,?,?,?,?)',
+                      (main.uid('TGT'), aid, f'https://{host}/x', host, '/x', 'http', 'a'))
+    main._auto_scope(aid)
+    with main.conn() as c:
+        dec = {r['host']: r['decision'] for r in c.execute('SELECT host,decision FROM targets WHERE assessment_id=?', (aid,))}
+    assert dec['api.acme.com'] == 'active' and dec['www.acme.com'] == 'excluded' and dec['evil.test'] == 'excluded'

@@ -1,4 +1,9 @@
 # Changelog
+## 0.34.0
+- Up-front authorization: New Assessment now has an Authorization section (capability profile + 'Pre-authorize this engagement now' + optional in-scope host allowlist). Pre-authorizing is the human scope decision made at creation — it sets the profile, marks the assessment ready and scope_version=1.
+- With a pre-authorized assessment, Run full assessment goes end to end with NO mid-run stop: static discovery -> auto-apply the host allowlist (matching hosts active, others excluded) -> autonomous agent. Non-pre-authorized assessments still hit the scope gate (back-compatible).
+- Static/artifact-only: pre-authorize with no hosts -> no network target is ever auto-activated; the agent works static candidates + authorized tools.
+- Tests: +4 (pre-authorize sets scope, pre-authorized skips the stop, non-pre-authorized still gates, host-allowlist auto-scope). 140 total.
 ## 0.33.0
 - Collapse the manual stage buttons into one orchestrated **Run full assessment**. New POST /run-full chains: static discovery + deep static analysis -> scope/authorization gate -> autonomous agent. The scope/capability-profile confirmation stays a human decision (the authorization boundary); everything else is driven automatically.
 - run-full is honest about preconditions: returns needs_artifact / needs_scope / no_leads / started|running, and the UI routes you to the right tab (Scope when authorization is needed). It won't start a second run while one is active.

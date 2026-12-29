@@ -46,6 +46,7 @@ def _ensure_col(c,table,col,decl):
 with conn() as c:
     _ensure_col(c,'assessments','capability_profile',"TEXT DEFAULT 'internal_disposable_uat'")
     _ensure_col(c,'assessments','provider',"TEXT DEFAULT 'ollama'")   # which model provider the run uses
+    _ensure_col(c,'assessments','scope_hosts',"TEXT DEFAULT ''")      # pre-authorized in-scope host allowlist (JSON)
     for _col in ('facts','evidence_ids','target_id','severity','title'):
         _ensure_col(c,'hypotheses',_col,'TEXT')
 
@@ -71,7 +72,7 @@ def detect_type(name):
     return 'file','unknown'
 
 class AssessmentCreate(BaseModel):
-    name:str=Field(min_length=1,max_length=120); environment:Literal['production','uat','staging','integration','sandbox','unknown']='unknown'; model_name:str=''; provider:str=''; transport:dict[str,Any]={'mode':'direct'}
+    name:str=Field(min_length=1,max_length=120); environment:Literal['production','uat','staging','integration','sandbox','unknown']='unknown'; model_name:str=''; provider:str=''; transport:dict[str,Any]={'mode':'direct'}; capability_profile:str='internal_disposable_uat'; scope_hosts:list[str]=[]; preauthorize:bool=False
 class ScopeDecision(BaseModel): target_id:str; decision:Literal['active','passive_only','excluded']
 class ScopeConfirm(BaseModel): targets:list[ScopeDecision]; capability_profile:str='internal_disposable_uat'
 class HttpProbe(BaseModel): target_id:str; method:str='GET'; path:str=''; headers:dict[str,str]={}; body:Any=None
@@ -126,9 +127,13 @@ def set_default_model(x:DefaultModel):
 def create_assessment(x:AssessmentCreate):
     aid=uid('ASM'); t=now(); transport=json.dumps(x.transport)
     model=x.model_name.strip() or default_model(); prov=x.provider.strip() or default_provider()
-    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,provider,transport,created_at,updated_at,scope_version) VALUES(?,?,?,?,?,?,?,?,?,0)',(aid,x.name,x.environment,'draft',model,prov,transport,t,t))
+    prof=(x.capability_profile or 'internal_disposable_uat').strip()
+    hosts=[h.strip() for h in x.scope_hosts if h.strip()] if x.preauthorize else []
+    status='ready' if x.preauthorize else 'draft'; sv=1 if x.preauthorize else 0   # pre-authorizing is the human scope decision, made up front
+    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,provider,transport,created_at,updated_at,scope_version,capability_profile,scope_hosts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(aid,x.name,x.environment,status,model,prov,transport,t,t,sv,prof,json.dumps(hosts)))
     (ASSESS/aid/'inputs').mkdir(parents=True); (ASSESS/aid/'evidence'/'raw').mkdir(parents=True); (ASSESS/aid/'evidence'/'redacted').mkdir(parents=True); (ASSESS/aid/'workspace').mkdir(parents=True)
     emit(aid,'assessment.created','Assessment created')
+    if x.preauthorize:emit(aid,'scope.confirmed',f'Pre-authorized at creation (profile {prof}'+(f'; in-scope hosts: {", ".join(hosts)}' if hosts else '; static/artifact assessment only')+')',{'profile':prof,'hosts':hosts})
     with conn() as c:r=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
     return {'data':rowdict(r)}
 
@@ -356,15 +361,37 @@ def _run_gate(aid):
         tg=bool(c.execute('SELECT 1 FROM targets WHERE assessment_id=?',(aid,)).fetchone())
     return active,cand,(bool(sv) and (sv['scope_version'] or 0)>=1),tg
 
+def _auto_scope(aid):
+    """Apply a pre-authorized host allowlist to discovered targets: matching hosts -> active, others -> excluded.
+    No-op without an allowlist, so a static/artifact-only pre-authorization never activates a network target."""
+    with conn() as c:
+        row=c.execute('SELECT scope_hosts FROM assessments WHERE id=?',(aid,)).fetchone()
+        hosts=[]
+        if row and row['scope_hosts']:
+            try:hosts=[h.lower() for h in json.loads(row['scope_hosts']) if h]
+            except Exception:hosts=[]
+        if not hosts:return 0
+        n=0
+        for tgt in c.execute('SELECT id,host FROM targets WHERE assessment_id=?',(aid,)).fetchall():
+            h=(tgt['host'] or '').lower()
+            match=any(h==e or h.endswith('.'+e) for e in hosts)
+            c.execute('UPDATE targets SET decision=? WHERE id=?',('active' if match else 'excluded',tgt['id']))
+            n+=1 if match else 0
+    emit(aid,'scope.confirmed',f'Auto-scoped {n} discovered target(s) active from the pre-authorized host allowlist',{'hosts':hosts,'active':n})
+    return n
+
 async def _orchestrate(aid):
-    """One autonomous pass: static discovery + deep static, then (if already authorized) the agent loop.
-    Stops at the scope/authorization gate — that decision stays with the human."""
+    """One autonomous pass: static discovery + deep static, apply any pre-authorized scope, then the agent loop.
+    When the assessment was NOT pre-authorized, it still stops at the scope gate — that decision stays with the human."""
     try:
         if not _static_done(aid):
             rid=uid('RUN');t=now()
             with conn() as c:c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PASSIVE_RECON','Profile application and discover targets',t,t))
             await asyncio.to_thread(passive_worker,aid,rid)   # discover URL targets from the build
             await deep_passive(aid)                           # deep static + candidate hypotheses
+        # if pre-authorized up front, apply the declared host scope to the freshly discovered targets (no human stop)
+        with conn() as c:sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
+        if sv and (sv['scope_version'] or 0)>=1:_auto_scope(aid)
         active,cand,scoped,tg=_run_gate(aid)
         if active or (cand and scoped):
             try:await agent_run(aid)                          # authorized -> run the autonomous loop
