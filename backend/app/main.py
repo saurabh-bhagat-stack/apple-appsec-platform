@@ -680,26 +680,41 @@ def _hyp_dicts(rows):
         h=dict(r);h['facts']=json.loads(h['facts']) if h.get('facts') else {};h['evidence_ids']=json.loads(h['evidence_ids']) if h.get('evidence_ids') else [];out.append(h)
     return out
 
-def _upsert_hypothesis(aid,target,d,target_evidence,closed=False):
+def assemble_candidate_context(c,a,cand,state,usage,profile):
+    facts=json.loads(cand['facts']) if cand.get('facts') else {}
+    ev=[redact_text(r['summary'] or '') for r in c.execute('SELECT summary FROM evidence WHERE assessment_id=? ORDER BY created_at DESC LIMIT 15',(a['id'],))]
+    gaps=[r['control'] for r in c.execute("SELECT control FROM coverage WHERE assessment_id=? AND status='untested'",(a['id'],))]
+    tools=capabilities.tools_for('artifact',profile)   # static/device tools (network tools are target-only)
+    return {'mode':'validate_candidate','application_profile':{'environment':a['environment']},
+      'candidate':{'id':cand['id'],'class':cand['class'],'claim':cand['claim'],'required_evidence':facts.get('required_evidence'),'observation':facts.get('observation'),'severity':cand['severity']},
+      'instruction':'Try to produce this candidate\'s required_evidence with an allowed tool, then update_hypothesis using the SAME hypothesis_id and set facts.reproduction, facts.confirmed_impact, facts.realistic_attacker_path, facts.client_reproducible (and facts.impact) once demonstrated. If validation needs a device, runtime state or human action, request a human_checkpoint. If it is expected behavior or not a real issue, close_hypothesis.',
+      'open_hypotheses':[{'id':r['id'],'class':r['class'],'claim':r['claim'],'status':r['status']} for r in c.execute("SELECT id,class,claim,status FROM hypotheses WHERE assessment_id=? AND status IN ('open','discovered','needs_work','unvalidated')",(a['id'],))],
+      'recent_evidence':ev,'coverage_gaps':gaps,
+      'allowed_tools':[{'name':t['name'],'description':t['description'],'side_effect_class':t['side_effect_class'],'args':tool_schemas.model_arg_spec(t['name'])} for t in tools],
+      'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
+
+def _upsert_hypothesis(aid,target,d,target_evidence,closed=False,default_hid=None):
     args=d.typed_arguments or {}
-    hid=args.get('hypothesis_id') or uid('HYP')
-    klass=args.get('class') or 'OBSERVATION'
-    claim=args.get('claim') or d.objective or klass.replace('_',' ').title()
+    hid=args.get('hypothesis_id') or default_hid or uid('HYP')
     facts=args.get('facts') if isinstance(args.get('facts'),dict) else {}
     with conn() as c:
-        ex=c.execute('SELECT facts,evidence_ids FROM hypotheses WHERE id=?',(hid,)).fetchone()
+        ex=c.execute('SELECT class,claim,title,severity,facts,evidence_ids,target_id FROM hypotheses WHERE id=?',(hid,)).fetchone()
+        klass=args.get('class') or (ex['class'] if ex else None) or 'OBSERVATION'   # keep the candidate's class on update
+        claim=args.get('claim') or (ex['claim'] if ex else None) or d.objective or klass.replace('_',' ').title()
         prev_facts=json.loads(ex['facts']) if ex and ex['facts'] else {}
         prev_ev=json.loads(ex['evidence_ids']) if ex and ex['evidence_ids'] else []
         merged_facts={**prev_facts,**facts}
         merged_ev=sorted(set(prev_ev)|set(target_evidence))
         impact=merged_facts.get('impact') if isinstance(merged_facts.get('impact'),dict) else {}
         sev,_=severity_for(klass,impact)
+        if ex and ex['severity'] and not impact:sev=ex['severity']               # keep provisional severity until impact is shown
         status='rejected' if closed else (args.get('status') or 'needs_work')
-        title=args.get('title') or claim
+        title=args.get('title') or (ex['title'] if ex else None) or claim
+        tid=(target['id'] if target and target.get('id') else (ex['target_id'] if ex else None))
         if ex:
-            c.execute('UPDATE hypotheses SET class=?,claim=?,status=?,reason=?,facts=?,evidence_ids=?,target_id=?,severity=?,title=?,updated_at=? WHERE id=?',(klass,claim,status,d.evidence_interpretation or '',json.dumps(merged_facts),json.dumps(merged_ev),target['id'],sev,title,now(),hid))
+            c.execute('UPDATE hypotheses SET class=?,claim=?,status=?,reason=?,facts=?,evidence_ids=?,target_id=?,severity=?,title=?,updated_at=? WHERE id=?',(klass,claim,status,d.evidence_interpretation or '',json.dumps(merged_facts),json.dumps(merged_ev),tid,sev,title,now(),hid))
         else:
-            c.execute('INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(hid,aid,klass,claim,status,d.evidence_interpretation or '',now(),now(),json.dumps(merged_facts),json.dumps(merged_ev),target['id'],sev,title))
+            c.execute('INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(hid,aid,klass,claim,status,d.evidence_interpretation or '',now(),now(),json.dumps(merged_facts),json.dumps(merged_ev),tid,sev,title))
     return hid
 
 def _validate_open(aid):
@@ -732,8 +747,9 @@ def _run_status(rid):
     return r['status'] if r else None
 
 async def agent_loop_core(aid,rid,runtime):
-    """One budgeted decision per iteration: ORIENT -> SELECT_ACTION -> ACT -> OBSERVE -> REASON -> VALIDATE,
-    looping per confirmed target until the model finishes, budget/no-progress trips, or a human checkpoint."""
+    """Budgeted, hypothesis-driven loop. First works each confirmed URL target, then works the open
+    static candidate hypotheses (trying to produce the required_evidence their 6 gates still need),
+    until the model finishes, budget/no-progress trips, or a human checkpoint is requested."""
     with conn() as c:
         arow=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
         if not arow:return
@@ -744,51 +760,72 @@ async def agent_loop_core(aid,rid,runtime):
     transport=json.loads(a.get('transport') or '{}')
     state=GraphState.from_json(srow['state_json']) if srow else GraphState(assessment_id=aid,run_id=rid,phase='PLAN')
     state.completed_tool_fingerprints=state.completed_tool_fingerprints or []
+    cap=getattr(getattr(runtime,'budget',None),'max_attempts_per_hypothesis',25)
     def _persist():
         with conn() as c:c.execute('INSERT OR REPLACE INTO graph_states VALUES(?,?,?,?)',(rid,aid,state.to_json(),now()))
     def _checkpoint(reason,extra=None):
         state.status='paused';state.human_checkpoint_id=f'CHK-{uuid.uuid4()}';state.phase='WAIT_SCOPE';_persist()
         with conn() as c:c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('paused',now(),rid))
         emit(aid,'checkpoint.required',reason,{**(extra or {}),'run_id':rid})
-    emit(aid,'qwen.decision','Autonomous assessment loop started',{'run_id':rid,'targets':len(targets),'profile':profile})
-    cap=getattr(getattr(runtime,'budget',None),'max_attempts_per_hypothesis',25)
-    for target in targets[:50]:
-        target_evidence=[];state.phase='HYPOTHESIZE';state.current_objective=f"Assess {target['host']}{target['base_path']}";state.loop_iteration+=1;_persist()
-        attempts=0;finished=False
+    async def _apply(d,work,evidence_list):
+        """Execute one decision. Returns 'return' (stop the whole run), 'finish' (next work item), or 'continue'."""
+        if d.action=='human_checkpoint':
+            _checkpoint(d.objective or 'Human checkpoint requested',{'work':work.get('label')});return 'return'
+        if d.action=='run_tool':
+            if d.side_effect_class not in capabilities.allowed_side_effects(profile):
+                _checkpoint(f'{d.side_effect_class} action requires confirmation',{'tool':d.tool_name});return 'return'
+            if not capabilities.tool_permitted(d.tool_name or '',work['target']['kind'],profile):
+                emit(aid,'error',f'Tool not permitted by profile: {d.tool_name}',{'profile':profile})
+            else:
+                try:
+                    args=resolve_args(d,work['target'],transport);res=await invoke_registered_tool(d.tool_name,args,allowed_scope=True)
+                    path=ASSESS/aid/'evidence'/'raw'/f'{uid("TOOL")}.json';path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(res,indent=2,default=str));eid=uid('EV')
+                    with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'tool-{d.tool_name}',redact_text(f"{d.tool_name} on {work['target']['host']}"),str(path),sha256(path),now()))
+                    emit(aid,'evidence.created',f'{d.tool_name} completed',{'evidence_id':eid,'fingerprint':res['fingerprint']})
+                    evidence_list.append(eid);state.completed_tool_fingerprints.append(res['fingerprint'])
+                    u=getattr(runtime,'usage',None)
+                    if u:u.tool_attempts=getattr(u,'tool_attempts',0)+1
+                except (ExecutionError,TypeError,KeyError,Exception) as e:
+                    emit(aid,'error',f'Tool {d.tool_name} failed',{'error':str(e)})
+            state.phase='OBSERVE';_persist();return 'continue'
+        if d.action in ('update_hypothesis','close_hypothesis'):
+            _upsert_hypothesis(aid,work['target'],d,evidence_list,closed=(d.action=='close_hypothesis'),default_hid=work.get('default_hid'));state.phase='REASON';_persist();return 'continue'
+        if d.action=='finish_phase':return 'finish'
+        return 'continue'
+    async def _work(ctx_builder,work):
+        """Run decision cycles for one work item (a target or a candidate). Returns 'return'/'halt'/'done'."""
+        evidence_list=[];state.phase='HYPOTHESIZE';state.current_objective=work['label'];state.loop_iteration+=1;_persist()
+        attempts=0
         while attempts<cap:
             attempts+=1
-            if _run_status(rid) in ('paused','cancelled'):_persist();return
-            with conn() as c:ctx=assemble_context(c,a,target,state,getattr(runtime,'usage',None),profile)
+            if _run_status(rid) in ('paused','cancelled'):_persist();return 'return'
+            with conn() as c:ctx=ctx_builder(c)
             step=await runtime.next(ctx)
             if step.get('status')!='decision':
-                emit(aid,'run.state',f"Loop halted: {step.get('status')}",step);finished=True;break
+                emit(aid,'run.state',f"Loop halted: {step.get('status')}",step);return 'halt'
             d=PentesterDecision(**step['decision']);emit(aid,'qwen.decision',d.concise_reason,step['decision'])
-            if d.action=='human_checkpoint':
-                _checkpoint(d.objective or 'Human checkpoint requested');return
-            if d.action=='run_tool':
-                if d.side_effect_class not in capabilities.allowed_side_effects(profile):
-                    _checkpoint(f'{d.side_effect_class} action requires confirmation',{'tool':d.tool_name});return
-                if not capabilities.tool_permitted(d.tool_name or '',target['kind'],profile):
-                    emit(aid,'error',f'Tool not permitted by profile: {d.tool_name}',{'profile':profile})
-                else:
-                    try:
-                        args=resolve_args(d,target,transport);res=await invoke_registered_tool(d.tool_name,args,allowed_scope=True)
-                        path=ASSESS/aid/'evidence'/'raw'/f'{uid("TOOL")}.json';path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(res,indent=2,default=str));eid=uid('EV')
-                        with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'tool-{d.tool_name}',redact_text(f'{d.tool_name} on {target["host"]}'),str(path),sha256(path),now()))
-                        emit(aid,'evidence.created',f'{d.tool_name} completed',{'evidence_id':eid,'fingerprint':res['fingerprint']})
-                        target_evidence.append(eid);state.completed_tool_fingerprints.append(res['fingerprint'])
-                        u=getattr(runtime,'usage',None)
-                        if u:u.tool_attempts=getattr(u,'tool_attempts',0)+1
-                    except (ExecutionError,TypeError,KeyError,Exception) as e:
-                        emit(aid,'error',f'Tool {d.tool_name} failed',{'error':str(e)})
-                state.phase='OBSERVE';_persist()
-            elif d.action in ('update_hypothesis','close_hypothesis'):
-                _upsert_hypothesis(aid,target,d,target_evidence,closed=(d.action=='close_hypothesis'));state.phase='REASON';_persist()
-            elif d.action=='finish_phase':
-                break
+            sig=await _apply(d,work,evidence_list)
+            if sig=='return':return 'return'
             _validate_open(aid)                                      # VALIDATE each open hypothesis against its evidence
             state.phase='ORIENT';_persist()
-        if finished:break
+            if sig=='finish':return 'done'
+            if work.get('default_hid'):                              # candidate resolved -> move on
+                with conn() as c:row=c.execute('SELECT status FROM hypotheses WHERE id=?',(work['default_hid'],)).fetchone()
+                if row and row['status'] in ('validated','rejected'):return 'done'
+        return 'done'
+    emit(aid,'qwen.decision','Autonomous assessment loop started',{'run_id':rid,'targets':len(targets),'profile':profile})
+    for target in targets[:50]:
+        work={'target':dict(target),'default_hid':None,'label':f"Assess {target['host']}{target['base_path']}"}
+        r=await _work((lambda c,target=target:assemble_context(c,a,target,state,getattr(runtime,'usage',None),profile)),work)
+        if r=='return':return
+        if r=='halt':finalize(aid,rid,state);return
+    with conn() as c:
+        cands=[dict(x) for x in c.execute("SELECT * FROM hypotheses WHERE assessment_id=? AND target_id IS NULL AND status IN ('discovered','needs_work','unvalidated')",(aid,))]
+    for cand in cands[:50]:
+        work={'target':{'id':None,'url':cand.get('url'),'host':'artifact','kind':'artifact','base_path':''},'default_hid':cand['id'],'label':f"Validate candidate {cand['class']}"}
+        r=await _work((lambda c,cand=cand:assemble_candidate_context(c,a,cand,state,getattr(runtime,'usage',None),profile)),work)
+        if r=='return':return
+        if r=='halt':finalize(aid,rid,state);return
     finalize(aid,rid,state)
 
 async def agent_loop(aid,rid):

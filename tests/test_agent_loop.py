@@ -108,3 +108,36 @@ def test_host_escape_is_blocked_by_server_owned_url():
     target = {'id': 'T', 'url': 'https://uat.example.test/api', 'host': 'uat.example.test', 'kind': 'http'}
     args = resolve_args(d, target, {'mode': 'direct'})
     assert args['url'] == 'https://uat.example.test/api', 'server overrides model-supplied url'
+
+
+def test_loop_works_static_candidate_to_validated_finding():
+    import json
+    _register_dummy()
+    # an assessment with one active target (so scope is confirmed) and a static candidate
+    aid, tid, rid = _new_assessment_with_active_target()
+    cid = uid('HYP')
+    with conn() as cx:
+        cx.execute("INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (cid, aid, 'ATS_ARBITRARY_LOADS', 'ATS allows cleartext loads', 'discovered', '', now(), now(),
+                    json.dumps({'required_evidence': ['capture a cleartext request'], 'observation': {}, 'source': 'static_analysis'}),
+                    '[]', None, 'medium', 'ATS allows cleartext loads'))
+    script = [
+        # target work: nothing to do, finish immediately
+        {'objective': 't', 'evidence_interpretation': 'no url tool needed', 'action': 'finish_phase',
+         'side_effect_class': 'read_only', 'concise_reason': 'skip target'},
+        # candidate work: produce evidence, then attach the gate facts to the SAME candidate id
+        {'objective': 'validate ATS', 'evidence_interpretation': 'capture', 'action': 'run_tool',
+         'tool_name': 'dummy_probe', 'typed_arguments': {}, 'side_effect_class': 'read_only', 'concise_reason': 'capture cleartext'},
+        {'objective': 'confirm ATS', 'evidence_interpretation': 'cleartext observed', 'action': 'update_hypothesis',
+         'typed_arguments': {'hypothesis_id': cid, 'facts': {'reproduction': 'steps', 'confirmed_impact': 'cleartext creds',
+                             'realistic_attacker_path': 'on-path attacker', 'client_reproducible': 'yes', 'impact': {'cross_user_data': True}}},
+         'side_effect_class': 'read_only', 'concise_reason': 'record proof'},
+    ]
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime(script)))
+
+    hyp = {h['id']: h for h in c.get(f'/api/assessments/{aid}/hypotheses').json()['data']}
+    assert hyp[cid]['status'] == 'validated', 'static candidate validated once gate facts + evidence attached'
+    assert hyp[cid]['class'] == 'ATS_ARBITRARY_LOADS', 'class preserved across update'
+    finds = c.get(f'/api/assessments/{aid}/findings').json()['data']
+    assert any(f['title'] == 'ATS allows cleartext loads' and f['status'] == 'validated' for f in finds)
