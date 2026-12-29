@@ -1,5 +1,6 @@
 # Changelog
 ## 0.28.0
+- Phase 1 (M1a): pinned `frida==17.32.3` python binding; validated the RealFridaEngine LIVE against a connected jailbroken iPhone (enumerated 161 installed apps over USB) — the stub-tested path confirmed on real hardware.
 - Phase 1 (M1a): iOS runtime instrumentation foundation. frida_engine.py wraps the official Frida bindings behind an injectable interface (RealFridaEngine over USB/usbmuxd or remote TCP; DeviceSession built server-side so the device password never flows through the model) - approach A. ios_dynamic.py adds frida_enumerate_apps, generic frida_run_script, and frida_recipe (baseline keychain_dump/nsuserdefaults_dump/ssl_unpin/jb_bypass templates from public MASTG/Frida patterns, to iterate and validate live - not proven bypasses). Objection is an optional fallback invoked as an external CLI, never vendored (approach C).
 - New authorized_device_runtime capability profile (permits non-idempotent on-device actions); all device* tools gated to device profiles only, so Frida/SSH tools never surface without an authorized connected device. Injectable-engine based, fully unit-tested with a stub (no device/frida in CI). Loop wiring (engine injection + checkpoints-become-live) is the next increment and needs the device for live validation. 105 tests pass.
 ## 0.27.0
