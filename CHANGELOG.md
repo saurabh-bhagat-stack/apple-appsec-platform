@@ -1,4 +1,6 @@
 # Changelog
+## 0.37.3
+- Sidebar status ('Backend ready') is now a footer pinned to the bottom of the sidebar with a separator and muted styling, instead of being crammed directly under the last nav button.
 ## 0.37.2
 - UI polish after the card fix: removed the over-tightening of card paragraphs (the Connectors card had become cramped) while keeping dashboard cards compact; the long assessment tab bar now wraps onto multiple lines instead of overflowing on narrower windows.
 ## 0.37.1
