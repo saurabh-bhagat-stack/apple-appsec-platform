@@ -16,8 +16,14 @@ DATA=Path(os.getenv('APPLE_APPSEC_DATA', Path.home()/"Library/Application Suppor
 DB=DATA/'app.db'; ASSESS=DATA/'assessments'; EVENTS: dict[str, asyncio.Queue]={}
 DATA.mkdir(parents=True, exist_ok=True); ASSESS.mkdir(parents=True, exist_ok=True)
 
+class _Conn(sqlite3.Connection):
+    # sqlite3's own context manager commits/rolls back but never closes; close on exit so long
+    # agent runs (many short transactions) don't leak file descriptors.
+    def __exit__(self,*a):
+        try:return super().__exit__(*a)
+        finally:self.close()
 def conn():
-    c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
+    c=sqlite3.connect(DB,factory=_Conn); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
 
 def init_db():
     with conn() as c:
@@ -91,7 +97,8 @@ def create_assessment(x:AssessmentCreate):
     with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,transport,created_at,updated_at,scope_version) VALUES(?,?,?,?,?,?,?,?,0)',(aid,x.name,x.environment,'draft',x.model_name,transport,t,t))
     (ASSESS/aid/'inputs').mkdir(parents=True); (ASSESS/aid/'evidence'/'raw').mkdir(parents=True); (ASSESS/aid/'evidence'/'redacted').mkdir(parents=True); (ASSESS/aid/'workspace').mkdir(parents=True)
     emit(aid,'assessment.created','Assessment created')
-    return {'data':rowdict(conn().execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone())}
+    with conn() as c:r=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
+    return {'data':rowdict(r)}
 
 @app.get('/api/assessments')
 def list_assessments():
@@ -113,7 +120,8 @@ async def upload_artifact(aid:str,file:UploadFile=File(...)):
     typ,platform=detect_type(safe); arid=uid('ART')
     with conn() as c:c.execute('INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?)',(arid,aid,typ,str(dst),sha256(dst),dst.stat().st_size,platform,now()))
     emit(aid,'artifact.ingested',f'Artifact ingested: {safe}',{'artifact_id':arid,'type':typ,'platform':platform})
-    return {'data':rowdict(conn().execute('SELECT * FROM artifacts WHERE id=?',(arid,)).fetchone())}
+    with conn() as c:r=c.execute('SELECT * FROM artifacts WHERE id=?',(arid,)).fetchone()
+    return {'data':rowdict(r)}
 
 @app.get('/api/assessments/{aid}/artifacts')
 def artifacts(aid:str):
@@ -152,7 +160,8 @@ async def start_passive(aid:str):
     rid=uid('RUN');t=now()
     with conn() as c:c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PASSIVE_RECON','Profile application and discover targets',t,t))
     asyncio.create_task(asyncio.to_thread(passive_worker,aid,rid))
-    return {'data':rowdict(conn().execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone())}
+    with conn() as c:r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
+    return {'data':rowdict(r)}
 
 @app.get('/api/assessments/{aid}/targets')
 def list_targets(aid:str):
@@ -173,7 +182,8 @@ def start_run(aid:str):
         if not active:raise HTTPException(400,'no active targets confirmed')
         c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PENTEST_LOOP','Build hypotheses and run evidence-driven tests',t,t))
     emit(aid,'qwen.decision','Assessment pentest loop started',{'run_id':rid})
-    return {'data':rowdict(conn().execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone())}
+    with conn() as c:r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
+    return {'data':rowdict(r)}
 
 @app.get('/api/assessments/{aid}/runs')
 def runs(aid:str):

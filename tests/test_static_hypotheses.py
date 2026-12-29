@@ -45,3 +45,29 @@ def test_declared_behavior_is_coverage_only_not_a_finding():
     assert hyps == []                            # declared tracking / Hermes presence are not candidates
     controls = {t['control'] for t in touches}
     assert 'MASVS-PRIVACY' in controls and 'MASVS-CODE' in controls
+
+
+def test_ats_additional_keys_and_tls_downgrade():
+    hyps, _ = derive({'ios_info_plist': ('EV', _res({'ats': {
+        'NSAllowsArbitraryLoadsInWebContent': True,
+        'NSAllowsArbitraryLoadsForMedia': True,
+        'NSAllowsLocalNetworking': True,
+        'NSExceptionDomains': {
+            'legacy.example': {'NSExceptionMinimumTLSVersion': 'TLSv1.0'},
+            'tp.example': {'NSThirdPartyExceptionAllowsInsecureHTTPLoads': True},
+        }}}))})
+    classes = {h['class'] for h in hyps}
+    assert classes == {'ATS_WEBCONTENT_LOADS', 'ATS_MEDIA_LOADS', 'ATS_LOCAL_NETWORKING', 'ATS_TLS_DOWNGRADE', 'ATS_INSECURE_EXCEPTION'}
+    assert all(h['status'] == 'discovered' for h in hyps)
+    assert next(h for h in hyps if h['class'] == 'ATS_TLS_DOWNGRADE')['severity'] == 'medium'
+
+
+def test_mac_persistence_and_usage_descriptions_are_coverage_touches():
+    hyps, touches = derive({
+        'mac_persistence': ('E7', _res({'persistence_items': 3})),
+        'usage_descriptions': ('E8', _res({'count': 5})),
+    })
+    assert hyps == []                            # neither is a candidate on its own
+    byc = {t['control']: t for t in touches}
+    assert byc['MASVS-PLATFORM']['status'] == 'in_progress'
+    assert 'MASVS-PRIVACY' in byc

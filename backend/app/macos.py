@@ -20,12 +20,3 @@ def permission_inventory(root:Path,out:Path)->ToolResult:
             if mode & 0o022: rows.append({'path':str(p),'mode':oct(mode),'uid':s.st_uid,'gid':s.st_gid,'world_or_group_writable':True})
         except:pass
     out.write_text(json.dumps(rows,indent=2));return ToolResult(facts={'writable_candidates':len(rows)},artifacts=[str(out)],limitations=['Writable candidates require consumer/privilege/behavior validation before finding'])
-
-def config_control_test(path:Path,old_value:str,new_value:str,runner)->ToolResult:
-    # Generic controlled mutation primitive. Caller provides deterministic behavior runner.
-    before=path.read_bytes(); baseline=runner(); text=before.decode('utf-8','ignore')
-    if old_value not in text:return ToolResult(status='blocked',limitations=['old value not present; mutation not performed'])
-    try:
-        path.write_text(text.replace(old_value,new_value,1)); changed=runner()
-    finally:path.write_bytes(before)
-    restored=runner();return ToolResult(facts={'baseline':baseline,'mutated':changed,'restored':restored,'behavior_changed':baseline!=changed,'restoration_matches':baseline==restored})
