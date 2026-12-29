@@ -1,4 +1,9 @@
 # Changelog
+## 0.33.0
+- Collapse the manual stage buttons into one orchestrated **Run full assessment**. New POST /run-full chains: static discovery + deep static analysis -> scope/authorization gate -> autonomous agent. The scope/capability-profile confirmation stays a human decision (the authorization boundary); everything else is driven automatically.
+- run-full is honest about preconditions: returns needs_artifact / needs_scope / no_leads / started|running, and the UI routes you to the right tab (Scope when authorization is needed). It won't start a second run while one is active.
+- Quick Passive, Deep Static Analysis and Run-agent-only move under an 'Advanced - run a single stage' control for manual/debug use.
+- Tests: 6 new orchestrator gate tests cover the full precondition matrix (136 total).
 ## 0.32.1
 - Fix assessment action toolbar: buttons were stretching to the full height of the file-upload block (flex align-items:stretch), rendering as oversized pale tiles. Toolbar is now align-items:center with a compact inline file picker and normal-height pill buttons (subtle border, primary highlighted).
 ## 0.32.0

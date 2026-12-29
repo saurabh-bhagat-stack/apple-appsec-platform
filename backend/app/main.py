@@ -344,6 +344,57 @@ async def deep_passive(aid:str):
     with conn() as c:c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid))
     return {'data':{'completed':True,'candidate_hypotheses':total_candidates}}
 
+def _static_done(aid):
+    with conn() as c:return bool(c.execute("SELECT 1 FROM runs WHERE assessment_id=? AND phase='PASSIVE_RECON'",(aid,)).fetchone())
+
+def _run_gate(aid):
+    """Current preconditions for the agent run: (has_active_target, has_static_candidate, scope_confirmed, any_target)."""
+    with conn() as c:
+        active=bool(c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone())
+        cand=bool(c.execute("SELECT 1 FROM hypotheses WHERE assessment_id=? AND target_id IS NULL AND status IN ('discovered','needs_work','unvalidated')",(aid,)).fetchone())
+        sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
+        tg=bool(c.execute('SELECT 1 FROM targets WHERE assessment_id=?',(aid,)).fetchone())
+    return active,cand,(bool(sv) and (sv['scope_version'] or 0)>=1),tg
+
+async def _orchestrate(aid):
+    """One autonomous pass: static discovery + deep static, then (if already authorized) the agent loop.
+    Stops at the scope/authorization gate — that decision stays with the human."""
+    try:
+        if not _static_done(aid):
+            rid=uid('RUN');t=now()
+            with conn() as c:c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PASSIVE_RECON','Profile application and discover targets',t,t))
+            await asyncio.to_thread(passive_worker,aid,rid)   # discover URL targets from the build
+            await deep_passive(aid)                           # deep static + candidate hypotheses
+        active,cand,scoped,tg=_run_gate(aid)
+        if active or (cand and scoped):
+            try:await agent_run(aid)                          # authorized -> run the autonomous loop
+            except HTTPException as e:emit(aid,'error',str(e.detail),{})
+        elif (not scoped) and (cand or tg):
+            emit(aid,'checkpoint.required','Static analysis complete — confirm scope & capability profile in the Scope tab to authorize the agent, then Run full assessment again',{})
+        else:
+            emit(aid,'run.state','Static analysis complete — no testable leads were discovered from the build',{})
+    except Exception as e:
+        emit(aid,'error',f'orchestration failed: {e}',{})
+
+@app.post('/api/assessments/{aid}/run-full')
+async def run_full(aid:str):
+    """Single orchestrated entry point: static analysis -> scope/authorization gate -> autonomous agent."""
+    with conn() as c:
+        a=c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone()
+        if not a:raise HTTPException(404,'assessment not found')
+        has_art=bool(c.execute('SELECT 1 FROM artifacts WHERE assessment_id=?',(aid,)).fetchone())
+        running=bool(c.execute("SELECT 1 FROM runs WHERE assessment_id=? AND status='running'",(aid,)).fetchone())
+    if not has_art:return {'data':{'status':'needs_artifact','message':'Upload a build first, then Run full assessment.'}}
+    if running:return {'data':{'status':'running','message':'A run is already in progress — see Activity.'}}
+    if _static_done(aid):   # static already ran: answer the gate synchronously so the user knows the next action
+        active,cand,scoped,tg=_run_gate(aid)
+        if not (active or (cand and scoped)):
+            if (not scoped) and (cand or tg):
+                return {'data':{'status':'needs_scope','message':'Confirm scope & capability profile in the Scope tab to authorize the agent, then Run full assessment again.'}}
+            return {'data':{'status':'no_leads','message':'Static analysis found no testable leads; nothing for the agent to run.'}}
+    asyncio.create_task(_orchestrate(aid))
+    return {'data':{'status':'started','message':'Running: static analysis → scope gate → autonomous agent. Watch Activity.'}}
+
 @app.get('/api/assessments/{aid}/coverage')
 def get_coverage(aid:str):
     with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM coverage WHERE assessment_id=?',(aid,))]}
