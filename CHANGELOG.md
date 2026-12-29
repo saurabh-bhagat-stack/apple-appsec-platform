@@ -1,4 +1,8 @@
 # Changelog
+## 0.35.0
+- Assessment screen restructured around the engagement workflow. A header bar carries the primary **Run full assessment** action plus a `⋯` menu for the secondary/rare actions (Generate report, run a single stage, delete). Navigation is grouped by phase — Overview / Setup (Build · Scope · Readiness) / Run (Activity · Checkpoints · Budget) / Results (Findings · Hypotheses · Evidence · Coverage) / Log (Audit) — instead of eleven flat tabs.
+- New **Overview** landing summarises build, authorization (profile + scope), targets, last run, findings by severity and coverage, with a next-step hint and the primary action.
+- New **Build** tab merges the upload control, artifacts list and discovered targets into one place; the `⋯` menu closes on outside click.
 ## 0.34.1
 - UI audit pass: the assessment tab bar now highlights the active tab (it never did); Dashboard assessment status is a pill (consistent with the environment pill); the Readiness device-registration form lays its fields out in a responsive column grid instead of full-width stacked inputs.
 ## 0.34.0

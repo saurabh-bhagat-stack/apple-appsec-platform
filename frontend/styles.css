@@ -5,3 +5,10 @@ section#app{margin-top:14px}
 .grid .card .actions{margin-top:auto}
 .adv{margin-top:12px;border-top:1px solid #e9eff6;padding-top:10px}.adv summary{cursor:pointer;color:#60748b;font-size:14px}.adv .actions{margin-top:10px}
 .formgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0 16px}
+.ahead{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:6px}.ahead h2{margin:0}
+.tabgroup{font-size:11px;color:#8294a8;text-transform:uppercase;letter-spacing:.05em;align-self:center;padding-left:12px;margin-left:4px;border-left:1px solid #dbe4ef}
+.menu{position:relative}.menu>summary{list-style:none;display:inline-block;background:#e8eef6;color:#17365d;border:1px solid #d3deeb;border-radius:8px;padding:10px 14px;cursor:pointer;font-weight:600}.menu>summary::-webkit-details-marker{display:none}
+.menupanel{position:absolute;right:0;top:calc(100% + 6px);background:white;border:1px solid #dfe7f1;border-radius:10px;box-shadow:0 10px 28px #183b5b26;padding:6px;min-width:230px;z-index:30;display:flex;flex-direction:column;gap:2px}
+.menupanel button{background:transparent;border:0;text-align:left;width:100%;padding:8px 10px;border-radius:6px;color:#17365d}.menupanel button:hover{background:#f0f5fb}.menupanel .danger{color:#b42318;background:transparent}.menupanel .danger:hover{background:#fdecea}
+.menusub{font-size:11px;color:#8294a8;text-transform:uppercase;letter-spacing:.05em;padding:8px 10px 2px}
+.nextbar{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-top:14px}
