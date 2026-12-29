@@ -8,6 +8,25 @@ def ssh(host,user,command,timeout=60):
     p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=8',f'{user}@{host}',command],capture_output=True,text=True,timeout=timeout)
     return p,None
 
+def ssh_password_exec(host,user,password,command,timeout=12,port=22):
+    """Run a command on the device over SSH with PASSWORD auth (jailbroken-device creds), keeping the
+    secret off argv (paramiko, not sshpass). Returns (stdout, returncode, err). err set on failure."""
+    try:
+        import paramiko
+    except Exception:
+        return '',None,'paramiko not installed (needed for password SSH)'
+    cli=paramiko.SSHClient();cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        cli.connect(host,port=port,username=user,password=password,timeout=timeout,allow_agent=False,look_for_keys=False,banner_timeout=timeout,auth_timeout=timeout)
+        _,out,errs=cli.exec_command(command,timeout=timeout)
+        so=out.read().decode('utf-8','replace');se=errs.read().decode('utf-8','replace');rc=out.channel.recv_exit_status()
+        return so,(rc if not se or so else rc),(se if rc!=0 and not so else '')
+    except Exception as e:
+        return '',None,str(e)
+    finally:
+        try:cli.close()
+        except Exception:pass
+
 def locate_ios_containers(host:str,user:str,bundle_id:str)->ToolResult:
     cmd=f'''for m in /private/var/mobile/Containers/Data/Application/*/.com.apple.mobile_container_manager.metadata.plist; do grep -a -q {bundle_id!r} "$m" 2>/dev/null && dirname "$m"; done; find /private/var/containers/Bundle/Application -maxdepth 2 -type d -name '*.app' -print 2>/dev/null'''
     try:

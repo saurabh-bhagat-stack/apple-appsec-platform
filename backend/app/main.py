@@ -436,8 +436,114 @@ with conn() as c:
     for sql in [
       "CREATE TABLE IF NOT EXISTS graph_states(run_id TEXT PRIMARY KEY,assessment_id TEXT,state_json TEXT,updated_at TEXT)",
       "CREATE TABLE IF NOT EXISTS request_templates(id TEXT PRIMARY KEY,assessment_id TEXT,method TEXT,url TEXT,headers TEXT,body TEXT,secret_handles TEXT,created_at TEXT)",
-      "CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY,assessment_id TEXT,run_id TEXT,hypothesis_id TEXT,kind TEXT,title TEXT,instructions TEXT,status TEXT,created_at TEXT,updated_at TEXT)"]:
+      "CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY,assessment_id TEXT,run_id TEXT,hypothesis_id TEXT,kind TEXT,title TEXT,instructions TEXT,status TEXT,created_at TEXT,updated_at TEXT)",
+      "CREATE TABLE IF NOT EXISTS devices(assessment_id TEXT PRIMARY KEY,host TEXT,ssh_user TEXT,secret_handle TEXT,bundle_id TEXT,created_at TEXT)"]:
         c.execute(sql)
+
+# ---------- Phase 0: device registration + environment readiness (preflight) ----------
+import socket as _socket
+from backend.app import preflight as _pf
+from backend.app.device import ssh_password_exec as _ssh_pw
+
+class DeviceReg(BaseModel):
+    host:str; ssh_user:str; password:str; bundle_id:str|None=None; port:int=22
+
+@app.post('/api/assessments/{aid}/device')
+def register_device(aid:str,x:DeviceReg):
+    with conn() as c:
+        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
+    h=VAULT.put(x.password,'device-ssh')          # password kept ONLY as a vault handle; never persisted or echoed
+    with conn() as c:c.execute('INSERT OR REPLACE INTO devices VALUES(?,?,?,?,?,?)',(aid,x.host,x.ssh_user,h,x.bundle_id,now()))
+    return {'data':{'host':x.host,'ssh_user':x.ssh_user,'bundle_id':x.bundle_id,'registered':True}}
+
+def _pf_port_free(port):
+    try:s=_socket.socket();s.settimeout(0.3);r=s.connect_ex(('127.0.0.1',int(port)));s.close();return r!=0
+    except Exception:return True
+
+def _pf_frida_host():
+    if not shutil.which('frida'):return None
+    try:return (subprocess.run(['frida','--version'],capture_output=True,text=True,timeout=8).stdout or '').strip() or None
+    except Exception:return None
+
+def _pf_ollama_models():
+    from urllib.request import urlopen
+    try:
+        with urlopen(os.getenv('OLLAMA_URL','http://127.0.0.1:11434').rstrip('/')+'/api/tags',timeout=3) as r:
+            return [m.get('name') for m in json.loads(r.read().decode()).get('models',[])]
+    except Exception:return None
+
+def _pf_model_smoke(model):
+    from urllib.request import Request,urlopen
+    from backend.app.engine import parse_decision
+    try:
+        body=json.dumps({'model':model,'prompt':'Return ONLY one JSON object: {"action":"finish_phase"}','stream':False,'format':'json','options':{'temperature':0}}).encode()
+        req=Request(os.getenv('OLLAMA_URL','http://127.0.0.1:11434').rstrip('/')+'/api/generate',data=body,headers={'content-type':'application/json'})
+        with urlopen(req,timeout=40) as r:resp=json.loads(r.read().decode()).get('response','')
+        parse_decision(resp);return True,''
+    except Exception as e:return False,str(e)
+
+def _pf_reachable(url):
+    import urllib.error
+    from urllib.request import urlopen
+    try:
+        with urlopen(url,timeout=2):return True
+    except urllib.error.HTTPError:return True          # something is listening (auth/404) -> reachable
+    except Exception:return False
+
+def _pf_usb_ids():
+    if not shutil.which('idevice_id'):return None
+    try:return [x for x in (subprocess.run(['idevice_id','-l'],capture_output=True,text=True,timeout=5).stdout or '').split() if x.strip()]
+    except Exception:return None
+
+def _pf_gather_device(host,user,pw,bundle):
+    out={'device_registered':True,'device_who':f'{user}@{host}','bundle':bundle or ''}
+    so,rc,err=_ssh_pw(host,user,pw,'echo ok; test -d /var/jb && echo ROOTLESS || echo ROOTFUL')
+    out['ssh_ok']=(not err and 'ok' in so);out['ssh_err']=err or ''
+    if not out['ssh_ok']:out['app_listable']=False;return out
+    out['jb_kind']='rootless' if 'ROOTLESS' in so else 'rootful';out['jb_prefix']='/var/jb' if 'ROOTLESS' in so else ''
+    fv,_,_=_ssh_pw(host,user,pw,(out['jb_prefix'] or '')+'/usr/sbin/frida-server --version 2>/dev/null || frida-server --version 2>/dev/null')
+    out['frida_device']=(fv.strip() or None);out['app_listable']=True;present=None
+    if bundle:
+        try:
+            r=subprocess.run(['frida-ps','-Uai'],capture_output=True,text=True,timeout=12)
+            if r.returncode==0 and r.stdout:present=(bundle in r.stdout)
+        except Exception:present=None
+        if present is None:
+            ao,_,_=_ssh_pw(host,user,pw,f'grep -rl {bundle!r} /private/var/mobile/Containers/Data/Application/*/.com.apple.mobile_container_manager.metadata.plist 2>/dev/null | head -1')
+            present=bool(ao.strip())
+    out['app_present']=present
+    return out
+
+def gather_preflight(aid):
+    with conn() as c:
+        a=c.execute('SELECT model FROM assessments WHERE id=?',(aid,)).fetchone()
+        dev=c.execute('SELECT * FROM devices WHERE assessment_id=?',(aid,)).fetchone()
+    model=(a['model'] if a and a['model'] else 'qwen3-14b:40k')
+    free_gb=None;writable=True
+    try:
+        os.makedirs(DATA,exist_ok=True);t=DATA/'.pf_write';t.write_text('ok');t.unlink()
+        st=os.statvfs(str(DATA));free_gb=st.f_bavail*st.f_frsize/1e9
+    except Exception:writable=False
+    models=_pf_ollama_models();smoke_ok,smoke_err=None,''
+    if models is not None and (model in models or any(n.split(':')[0]==model.split(':')[0] for n in models)):
+        smoke_ok,smoke_err=_pf_model_smoke(model)
+    burp=os.getenv('BURP_MCP_URL','http://127.0.0.1:9876')
+    p={'data_dir':str(DATA),'free_gb':free_gb,'writable':writable,'model':model,'ollama_models':models,
+       'model_smoke':smoke_ok,'model_smoke_err':smoke_err,'frida_host':_pf_frida_host(),
+       'mitm_installed':bool(shutil.which('mitmdump')),'mitm_port':8080,'mitm_port_free':_pf_port_free(8080),
+       'burp_endpoint':burp,'burp_reachable':_pf_reachable(burp),'usb_ids':_pf_usb_ids()}
+    if dev:
+        try:pw=VAULT.get(dev['secret_handle'])
+        except Exception:pw=None
+        if pw is not None:p.update(_pf_gather_device(dev['host'],dev['ssh_user'],pw,dev['bundle_id']))
+        else:p.update({'device_registered':True,'ssh_ok':False,'ssh_err':'device credential expired; re-register the device','app_listable':False})
+    return p
+
+@app.get('/api/assessments/{aid}/preflight')
+def preflight_endpoint(aid:str):
+    with conn() as c:
+        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
+    return {'data':_pf.build_checks(gather_preflight(aid))}
 
 class RawRequestImport(BaseModel):
     raw_request:str
