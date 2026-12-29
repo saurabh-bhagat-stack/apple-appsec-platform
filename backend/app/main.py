@@ -834,7 +834,8 @@ def _validate_open(aid):
             status,gates=evaluate_hypothesis(h,ev,scope)
             c.execute('UPDATE hypotheses SET status=?,reason=?,updated_at=? WHERE id=?',(status,'; '.join(f'{g.gate}:{g.reason}' for g in gates),now(),h['id']))
 
-def finalize(aid,rid,state,paused=False):
+def finalize(aid,rid,state):
+    paused=bool(_raise_device_checkpoints(aid,rid))                  # open device-bound leads -> checkpoints (every exit path)
     with conn() as c:
         seed_coverage(c,aid)                                         # COVERAGE_REVIEW
         rows=c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,)).fetchall()
@@ -954,7 +955,7 @@ async def agent_loop_core(aid,rid,runtime):
         r=await _work((lambda c,cand=cand:assemble_candidate_context(c,a,cand,state,getattr(runtime,'usage',None),profile)),work)
         if r=='return':return
         if r=='halt':finalize(aid,rid,state);return
-    finalize(aid,rid,state,paused=bool(_raise_device_checkpoints(aid,rid)))
+    finalize(aid,rid,state)
 
 def _raise_device_checkpoints(aid,rid):
     """For every still-open static candidate whose class can only be proven by a device/analyst capture and

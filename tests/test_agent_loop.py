@@ -314,3 +314,16 @@ def test_no_checkpoint_for_validated_candidate():
     cps = [x for x in c.get(f'/api/assessments/{aid}/checkpoints').json()['data'] if x['hypothesis_id'] == cid]
     assert cps == []
     assert any(f for f in c.get(f'/api/assessments/{aid}/findings').json()['data'])
+
+
+def test_halt_path_still_raises_device_checkpoints():
+    # regression: a loop that HALTS (model returns a non-decision) must still sweep open leads into
+    # checkpoints, not finalize as 'complete' with no next action (the bug seen in a live qwen run)
+    _register_dummy()
+    aid, rid = _static_only_assessment()
+    c.put(f'/api/assessments/{aid}/scope', json={'targets': []})
+    cid = _static_candidate(aid, klass='OVERBROAD_ENTITLEMENT')
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime([])))   # empty script -> no_progress -> halt
+    cps = [x for x in c.get(f'/api/assessments/{aid}/checkpoints').json()['data'] if x['hypothesis_id'] == cid]
+    assert len(cps) == 1 and cps[0]['status'] == 'waiting'
+    assert c.get(f'/api/assessments/{aid}/runs').json()['data'][0]['status'] == 'paused'
