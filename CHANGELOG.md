@@ -1,4 +1,6 @@
 # Changelog
+## 0.38.0
+- Fixed the scope prompt re-appearing after it was already confirmed. Three causes: (1) `_static_done` keyed off a run still in phase PASSIVE_RECON, but passive moves the run to WAIT_SCOPE, so the orchestrator thought discovery never ran and re-ran it (re-raising the checkpoint) on every Run full assessment — it now keys off the url-scan evidence; (2) `passive_worker` forced `scope_required` + a 'confirm discovered targets' checkpoint unconditionally — now only when NEW network targets are discovered AND the engagement was not already authorized (so a build with no network targets, or an already-authorized one, proceeds); (3) `deep_passive` downgraded an already-authorized assessment back to `scope_required` — it no longer does.
 ## 0.37.3
 - Sidebar status ('Backend ready') is now a footer pinned to the bottom of the sidebar with a separator and muted styling, instead of being crammed directly under the last nav button.
 ## 0.37.2

@@ -15,9 +15,13 @@ def _artifact(aid):
                   (main.uid('ART'), aid, 'ios', '/tmp/x.bin', 'sha', 1, 'ios', main.now()))
 
 def _passive_run(aid):
+    # Simulate what passive_worker actually leaves behind: a run plus the url-scan
+    # evidence row that _static_done keys on.
     with main.conn() as c:
         c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',
-                  (main.uid('RUN'), aid, 'paused', 'PASSIVE_RECON', 'x', main.now(), main.now()))
+                  (main.uid('RUN'), aid, 'paused', 'WAIT_SCOPE', 'x', main.now(), main.now()))
+        c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',
+                  (main.uid('EV'), aid, 'artifact-url-scan', 'sim', '/tmp/x', 'sha', main.now()))
 
 def _candidate(aid):
     with main.conn() as c:
@@ -105,3 +109,17 @@ def test_auto_scope_applies_host_allowlist():
     with main.conn() as c:
         dec = {r['host']: r['decision'] for r in c.execute('SELECT host,decision FROM targets WHERE assessment_id=?', (aid,))}
     assert dec['api.acme.com'] == 'active' and dec['www.acme.com'] == 'excluded' and dec['evil.test'] == 'excluded'
+
+
+def test_authorized_static_done_does_not_reask_scope(monkeypatch):
+    # Regression: an already-authorized assessment with static done + a candidate must
+    # proceed to the agent, not re-raise the scope gate (the "asked scope again" bug).
+    _no_spawn(monkeypatch)
+    aid = _mk(); _artifact(aid); _passive_run(aid); _candidate(aid); _scope(aid)
+    assert _run_full(aid)['status'] == 'started'
+
+def test_static_done_survives_phase_change(monkeypatch):
+    # _static_done must stay true once the url-scan evidence exists, even though the run's
+    # phase has moved to WAIT_SCOPE — otherwise discovery (and the scope prompt) re-runs.
+    aid = _mk(); _artifact(aid); _passive_run(aid)
+    assert main._static_done(aid) is True

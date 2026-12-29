@@ -191,8 +191,20 @@ def passive_worker(aid,runid):
         with conn() as c:
             for u,src in urls:
                 z=urlparse(u); tid=uid('TGT'); c.execute('INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source) VALUES(?,?,?,?,?,?,?)',(tid,aid,u,z.hostname or '',z.path or '/', 'graphql' if 'graphql' in u.lower() else 'http',src))
-            c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid));c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('paused','WAIT_SCOPE',now(),runid))
-        emit(aid,'checkpoint.required','Confirm discovered targets for active testing',{'run_id':runid})
+            sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
+            authorized=bool(sv) and (sv['scope_version'] or 0)>=1
+            # Only stop for a human scope decision when NEW network targets were discovered
+            # AND the engagement was not already authorized up front. No targets, or an
+            # already-authorized assessment, proceeds without re-asking.
+            need_scope=bool(urls) and not authorized
+            if need_scope:
+                c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid));c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('paused','WAIT_SCOPE',now(),runid))
+            else:
+                c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('done','PASSIVE_RECON',now(),runid))
+        if need_scope:
+            emit(aid,'checkpoint.required','Confirm discovered targets for active testing',{'run_id':runid})
+        else:
+            emit(aid,'run.state',f'Passive discovery complete — {len(urls)} network target(s) found',{'run_id':runid,'count':len(urls)})
     except Exception as e:
         with conn() as c:c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('failed',now(),runid))
         emit(aid,'error',str(e),{'run_id':runid})
@@ -346,11 +358,17 @@ async def deep_passive(aid:str):
                         if u in existing:continue
                         z=urlparse(u);c.execute('INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source) VALUES(?,?,?,?,?,?,?)',(uid('TGT'),aid,u,z.hostname or '',z.path or '/','graphql' if 'graphql' in u.lower() else 'http',ar['id']))
             except:pass
-    with conn() as c:c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid))
+    with conn() as c:
+        sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
+        if not (sv and (sv['scope_version'] or 0)>=1):   # never downgrade an already-authorized assessment back to scope_required
+            c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid))
     return {'data':{'completed':True,'candidate_hypotheses':total_candidates}}
 
 def _static_done(aid):
-    with conn() as c:return bool(c.execute("SELECT 1 FROM runs WHERE assessment_id=? AND phase='PASSIVE_RECON'",(aid,)).fetchone())
+    # Passive always writes an 'artifact-url-scan' evidence row per artifact, so this stays
+    # true even after the run's phase moves on (e.g. to WAIT_SCOPE). Keeps _orchestrate from
+    # re-running discovery — and re-raising the scope checkpoint — on every Run full assessment.
+    with conn() as c:return bool(c.execute("SELECT 1 FROM evidence WHERE assessment_id=? AND kind='artifact-url-scan'",(aid,)).fetchone())
 
 def _run_gate(aid):
     """Current preconditions for the agent run: (has_active_target, has_static_candidate, scope_confirmed, any_target)."""
