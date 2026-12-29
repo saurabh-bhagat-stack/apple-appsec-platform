@@ -1,0 +1,97 @@
+"""Derive CANDIDATE hypotheses and coverage touches from static-analysis facts.
+
+These are leads, never findings: every hypothesis is emitted with status 'discovered'
+and a `required_evidence` list describing what runtime/behavioral proof the 6 validation
+gates still need. Nothing here is marked 'validated', so `correlate_hypotheses` will not
+turn a static candidate into a finding until an agent or human attaches reproduction and
+impact evidence. Coverage controls the analysis touched move off 'untested' so the
+Coverage view reflects what was actually examined.
+"""
+from __future__ import annotations
+from typing import Any
+
+# hypothesis class -> (MASVS/API coverage control, provisional candidate severity)
+CLASS_COVERAGE = {
+    'ATS_ARBITRARY_LOADS':      ('MASVS-NETWORK', 'medium'),
+    'ATS_INSECURE_EXCEPTION':   ('MASVS-NETWORK', 'low'),
+    'INSECURE_UPDATE_MECHANISM': ('MASVS-RESILIENCE', 'medium'),
+    'INSECURE_INSTALLER_SCRIPT': ('MASVS-PLATFORM', 'low'),
+    'PERSISTENCE_MECHANISM':    ('MASVS-PLATFORM', 'low'),
+    'INSECURE_LOCAL_STORAGE':   ('MASVS-STORAGE', 'low'),
+    'WEAK_FILE_PERMISSIONS':    ('MASVS-PLATFORM', 'low'),
+}
+
+
+def _coverage_for(klass: str) -> tuple[str, str]:
+    return CLASS_COVERAGE.get(klass, ('MASVS-CODE', 'low'))
+
+
+def derive(results: dict[str, Any]) -> tuple[list[dict], list[dict]]:
+    """results: name -> (evidence_id, ToolResult). Returns (candidate_hypotheses, coverage_touches)."""
+    hyps: list[dict] = []
+    touches: list[dict] = []
+
+    def hypo(klass, claim, eid, required, observation):
+        control, sev = _coverage_for(klass)
+        hyps.append({'class': klass, 'claim': claim, 'status': 'discovered', 'severity': sev,
+                     'evidence_ids': [eid] if eid else [],
+                     'facts': {'required_evidence': required, 'observation': observation, 'source': 'static_analysis'}})
+        touches.append({'control': control, 'status': 'in_progress', 'evidence_ids': [eid] if eid else [],
+                        'limitations': 'Static candidate requires runtime/behavioral validation.'})
+
+    def touch(control, eid, limitation, status='reviewed'):
+        touches.append({'control': control, 'status': status, 'evidence_ids': [eid] if eid else [], 'limitations': limitation})
+
+    for name, (eid, res) in results.items():
+        f = getattr(res, 'facts', None) or {}
+        base = name.split(':')[0]
+        if base == 'ios_info_plist':
+            ats = f.get('ats') if isinstance(f.get('ats'), dict) else {}
+            if ats.get('NSAllowsArbitraryLoads') is True:
+                hypo('ATS_ARBITRARY_LOADS', 'App Transport Security allows arbitrary (cleartext) loads', eid,
+                     ['runtime capture of a cleartext HTTP request made by the app'], {'NSAllowsArbitraryLoads': True})
+            for dom, cfg in (ats.get('NSExceptionDomains') or {}).items():
+                if isinstance(cfg, dict) and cfg.get('NSExceptionAllowsInsecureHTTPLoads') is True:
+                    hypo('ATS_INSECURE_EXCEPTION', f'ATS exception domain {dom} permits insecure HTTP loads', eid,
+                         ['confirm the domain is reachable over cleartext at runtime'], {'domain': dom})
+        elif base == 'updaters':
+            feed = f.get('feed_url')
+            if feed and str(feed).lower().startswith('http://'):
+                hypo('INSECURE_UPDATE_MECHANISM', f'Updater feed is served over cleartext HTTP: {feed}', eid,
+                     ['demonstrate a tampered or downgraded update is accepted'], {'feed_url': feed})
+            elif feed and not f.get('sparkle_public_key_present'):
+                hypo('INSECURE_UPDATE_MECHANISM', 'Updater configured without a Sparkle signing key (SUPublicEDKey/DSAKey absent)', eid,
+                     ['demonstrate an unsigned update is accepted'], {'feed_url': feed, 'signing_key': False})
+        elif base == 'installer_scripts':
+            for item in (f.get('items') or [])[:10]:
+                risky = [h for h in (item.get('hits') or []) if h in ('network_download', 'sudo_or_root', 'unsafe_tmp')]
+                if risky:
+                    hypo('INSECURE_INSTALLER_SCRIPT', f"Installer script {item.get('path')} performs {', '.join(risky)}", eid,
+                         ['a writable component in the privileged install chain plus a demonstrated behavioral effect'],
+                         {'path': item.get('path'), 'hits': item.get('hits')})
+        elif base == 'launch_plists':
+            for item in (f.get('items') or []):
+                if item.get('run_at_load') or item.get('keep_alive'):
+                    hypo('PERSISTENCE_MECHANISM', f"Persistent launch item {item.get('label')} ({item.get('plist')})", eid,
+                         ['a writable target executable or an argument-injection path'],
+                         {'label': item.get('label'), 'executable': item.get('executable')})
+        elif base == 'local_storage':
+            for item in (f.get('files') or [])[:10]:
+                hypo('INSECURE_LOCAL_STORAGE', f"Local file {item.get('path')} matches sensitive keywords: {', '.join(item.get('keywords') or [])}", eid,
+                     ['confirm a plaintext sensitive value and a weak data-protection class'],
+                     {'path': item.get('path'), 'keywords': item.get('keywords')})
+        elif base == 'writable_paths':
+            n = f.get('writable_candidates') or 0
+            if n:
+                hypo('WEAK_FILE_PERMISSIONS', f'{n} world/group-writable path(s) detected in the artifact tree', eid,
+                     ['confirm a security-relevant file is attacker-writable and consumed with privilege'], {'count': n})
+        elif base == 'privacy_manifest':
+            if f.get('tracking'):
+                touch('MASVS-PRIVACY', eid, 'Privacy manifest declares tracking; declared behavior, not a finding by itself.')
+        elif base == 'hermes':
+            if f.get('hermes_indicators'):
+                touch('MASVS-CODE', eid, 'React Native Hermes bytecode present; source-level review needs a matching hbcdump toolchain.', 'in_progress')
+        elif base == 'sqlite_inventory':
+            if f.get('databases'):
+                touch('MASVS-STORAGE', eid, 'Application SQLite databases present; inspect for unprotected sensitive data.', 'in_progress')
+    return hyps, touches

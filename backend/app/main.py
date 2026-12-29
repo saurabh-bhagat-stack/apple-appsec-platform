@@ -247,12 +247,37 @@ async def agent_run(aid:str):
 async def deep_passive(aid:str):
     with conn() as c:arts=[dict(x) for x in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]
     if not arts:raise HTTPException(400,'no artifacts')
+    from backend.app import static_hypotheses
+    total_candidates=0
     for ar in arts:
         src=Path(ar['path']); ws=ASSESS/aid/'workspace'/ar['id']; ev=ASSESS/aid/'evidence'/'raw'/ar['id'];results=await asyncio.to_thread(analyze_artifact,src,ws,ev)
+        recorded={}
         for name,res in results.items():
-            out=ev/f'{name}_result.json';out.parent.mkdir(parents=True,exist_ok=True);out.write_text(json.dumps(res.model_dump(),indent=2));eid=uid('EV')
+            safe=name.replace(':','_'); out=ev/f'{safe}_result.json';out.parent.mkdir(parents=True,exist_ok=True);out.write_text(json.dumps(res.model_dump(),indent=2));eid=uid('EV')
             with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,name,f'{name}: {res.status}',str(out),sha256(out),now()))
             emit(aid,'evidence.created',f'{name} completed',{'evidence_id':eid,'facts':res.facts,'limitations':res.limitations})
+            recorded[name]=(eid,res)
+        # derive CANDIDATE hypotheses (leads, never validated) + coverage touches from the static facts
+        hyps,touches=static_hypotheses.derive(recorded)
+        total_candidates+=len(hyps)
+        created=[]
+        with conn() as c:
+            seed_coverage(c,aid)
+            for h in hyps:
+                hid=uid('HYP');req='; '.join(h['facts'].get('required_evidence') or [])
+                c.execute('INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(hid,aid,h['class'],h['claim'],h['status'],'Candidate from static analysis; required evidence: '+req,now(),now(),json.dumps(h['facts']),json.dumps(h['evidence_ids']),None,h['severity'],h['claim']))
+                created.append((hid,h))
+            agg={}
+            for t in touches:
+                cur=agg.setdefault(t['control'],{'status':'reviewed','ev':set(),'lim':set()})
+                if t['status']=='in_progress':cur['status']='in_progress'
+                cur['ev'].update(t['evidence_ids']);cur['lim'].add(t['limitations'])
+            for control,v in agg.items():
+                row=c.execute('SELECT evidence_ids FROM coverage WHERE assessment_id=? AND control=?',(aid,control)).fetchone()
+                prev=set(json.loads(row['evidence_ids']) if row and row['evidence_ids'] else [])
+                c.execute('UPDATE coverage SET status=?,evidence_ids=?,limitations=? WHERE assessment_id=? AND control=?',(v['status'],json.dumps(sorted(prev|v['ev'])),' '.join(sorted(v['lim'])),aid,control))
+        for hid,h in created:  # emit outside the write transaction (emit opens its own connection)
+            emit(aid,'hypothesis.created',f"{h['class']}: {h['claim']}",{'hypothesis_id':hid,'severity':h['severity'],'status':h['status']})
         sp=ev/'strings.json'
         if sp.exists():
             try:
@@ -265,7 +290,7 @@ async def deep_passive(aid:str):
                         z=urlparse(u);c.execute('INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source) VALUES(?,?,?,?,?,?,?)',(uid('TGT'),aid,u,z.hostname or '',z.path or '/','graphql' if 'graphql' in u.lower() else 'http',ar['id']))
             except:pass
     with conn() as c:c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid))
-    return {'data':{'completed':True}}
+    return {'data':{'completed':True,'candidate_hypotheses':total_candidates}}
 
 @app.get('/api/assessments/{aid}/coverage')
 def get_coverage(aid:str):

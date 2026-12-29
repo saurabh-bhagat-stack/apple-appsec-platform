@@ -1,4 +1,6 @@
 # Changelog
+## 0.17.0
+- Deep analysis now derives candidate hypotheses and coverage from the static facts (`static_hypotheses.py`): ATS arbitrary/exception loads, insecure Sparkle updater (HTTP feed / no signing key), risky installer scripts, launch persistence, sensitive local storage and world-writable paths become `discovered` leads with a `required_evidence` list, and the MASVS/API coverage controls they touch move off `untested`. Candidates are never auto-validated, so they do not become findings until an agent/human supplies reproduction + impact. Declared behavior (privacy tracking, Hermes presence) updates coverage only.
 ## 0.16.0
 - The loop now advertises each tool's model-arg schema to the model in `allowed_tools` (`tool_schemas.model_arg_spec`), and the system prompt tells it to populate `typed_arguments` to match and to omit server-injected connection params, so a live model fills tool args correctly instead of guessing.
 ## 0.15.0
