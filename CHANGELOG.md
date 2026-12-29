@@ -1,4 +1,6 @@
 # Changelog
+## 0.32.1
+- Fix assessment action toolbar: buttons were stretching to the full height of the file-upload block (flex align-items:stretch), rendering as oversized pale tiles. Toolbar is now align-items:center with a compact inline file picker and normal-height pill buttons (subtle border, primary highlighted).
 ## 0.32.0
 - Scope tab now has a capability-profile selector (internal_disposable_uat / read_only_prod / authorized_external_mcp / authorized_device_runtime / authorized_full_runtime); confirming scope stores it, and the selector preselects the assessment's current profile. This is how an engagement opts the agent into Burp/Frida tools from the UI.
 - Live-verified end to end: with authorized_external_mcp set, qwen3-14b autonomously chose `mcp_call` -> Burp (browser_list_requests, correctly argued) in the agent loop, and the run-path tool invocation returned live Burp data with evidence captured.
