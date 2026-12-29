@@ -663,6 +663,10 @@ register(ToolDefinition('mac_launch_plist_graph','1.0','Build launch persistence
 register(ToolDefinition('privacy_manifest','1.0','Parse Apple privacy manifest'),privacy_manifest)
 register(ToolDefinition('usage_descriptions','1.0','Map usage descriptions'),usage_descriptions)
 register(ToolDefinition('mac_update_detect','1.0','Detect updater mechanisms'),detect_updaters)
+from backend.app.entitlements import entitlements_scan
+from backend.app.secret_scan import secret_material_scan
+register(ToolDefinition('entitlements_scan','1.0','Scan .entitlements for over-broad grants'),entitlements_scan)
+register(ToolDefinition('embedded_secret_scan','1.0','Scan the tree for high-signal secret material'),secret_material_scan)
 
 
 from backend.app.state_machine import validate_state

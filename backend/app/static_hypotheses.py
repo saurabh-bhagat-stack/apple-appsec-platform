@@ -23,6 +23,10 @@ CLASS_COVERAGE = {
     'PERSISTENCE_MECHANISM':    ('MASVS-PLATFORM', 'low'),
     'INSECURE_LOCAL_STORAGE':   ('MASVS-STORAGE', 'low'),
     'WEAK_FILE_PERMISSIONS':    ('MASVS-PLATFORM', 'low'),
+    'CUSTOM_URL_SCHEME':        ('MASVS-PLATFORM', 'low'),
+    'OVERBROAD_ENTITLEMENT':    ('MASVS-PLATFORM', 'medium'),
+    'DEBUGGABLE_BINARY':        ('MASVS-RESILIENCE', 'low'),
+    'EMBEDDED_SECRET_MATERIAL': ('MASVS-CODE', 'medium'),
 }
 
 
@@ -73,6 +77,11 @@ def derive(results: dict[str, Any]) -> tuple[list[dict], list[dict]]:
                 if tls in ('TLSv1.0', 'TLSv1.1'):
                     hypo('ATS_TLS_DOWNGRADE', f'ATS exception domain {dom} lowers the minimum TLS version to {tls}', eid,
                          ['confirm the domain negotiates the downgraded TLS version at runtime'], {'domain': dom, 'minimum_tls': tls})
+            schemes = [s for ut in (f.get('url_types') or []) if isinstance(ut, dict)
+                       for s in (ut.get('CFBundleURLSchemes') or [])]
+            if schemes:
+                hypo('CUSTOM_URL_SCHEME', f'App registers custom URL scheme(s): {", ".join(map(str, schemes[:8]))}', eid,
+                     ['confirm a sensitive action is reachable via the scheme without origin/user confirmation'], {'schemes': schemes})
         elif base == 'updaters':
             feed = f.get('feed_url')
             if feed and str(feed).lower().startswith('http://'):
@@ -113,6 +122,24 @@ def derive(results: dict[str, Any]) -> tuple[list[dict], list[dict]]:
         elif base == 'sqlite_inventory':
             if f.get('databases'):
                 touch('MASVS-STORAGE', eid, 'Application SQLite databases present; inspect for unprotected sensitive data.', 'in_progress')
+        elif base == 'entitlements':
+            for item in (f.get('items') or []):
+                ent = item.get('entitlements') or {}
+                kag = ent.get('keychain-access-groups')
+                if any('*' in str(g) for g in (kag if isinstance(kag, list) else [kag] if kag else [])):
+                    hypo('OVERBROAD_ENTITLEMENT', f"Wildcard keychain-access-groups in {item.get('path')}", eid,
+                         ['confirm another app/group can read the shared keychain items'], {'path': item.get('path'), 'keychain_access_groups': kag})
+                ad = ent.get('com.apple.developer.associated-domains')
+                if any('*' in str(d) for d in (ad if isinstance(ad, list) else [ad] if ad else [])):
+                    hypo('OVERBROAD_ENTITLEMENT', f"Wildcard associated-domains in {item.get('path')}", eid,
+                         ['confirm universal-link/credential handling accepts an attacker-controlled domain'], {'path': item.get('path'), 'associated_domains': ad})
+                if ent.get('get-task-allow') is True:
+                    hypo('DEBUGGABLE_BINARY', f"get-task-allow enabled in {item.get('path')} (debuggable build)", eid,
+                         ['confirm the distributed build attaches to a debugger on a non-development device'], {'path': item.get('path')})
+        elif base == 'embedded_secrets':
+            for item in (f.get('items') or [])[:20]:
+                hypo('EMBEDDED_SECRET_MATERIAL', f"High-signal secret material in {item.get('path')}: {', '.join(item.get('kinds') or [])}", eid,
+                     ['confirm the key/secret is live (not a test or public value) and grants unauthorized access'], {'path': item.get('path'), 'kinds': item.get('kinds')})
         elif base == 'mac_persistence':
             if f.get('persistence_items'):
                 touch('MASVS-PLATFORM', eid, 'macOS LaunchAgents/Daemons/LoginItems present; validate a writable target or argument-injection path before finding.', 'in_progress')

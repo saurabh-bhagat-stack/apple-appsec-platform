@@ -118,6 +118,8 @@ def deep_static_analysis(root:Path,evidence:Path)->dict[str,ToolResult]:
     from backend.app.apple_tools import ios_info_plist
     from backend.app.hermes import detect_hbc
     from backend.app.update_analysis import detect_updaters
+    from backend.app.entitlements import entitlements_scan
+    from backend.app.secret_scan import secret_material_scan
     out:dict[str,ToolResult]={}
     def guard(name,fn):
         try:out[name]=fn()
@@ -132,6 +134,8 @@ def deep_static_analysis(root:Path,evidence:Path)->dict[str,ToolResult]:
     guard('launch_plists',lambda:launch_plist_graph(root,evidence/'launch_plists.json'))
     guard('mac_persistence',lambda:persistence_graph(root,evidence/'mac_persistence.json'))
     guard('writable_paths',lambda:permission_inventory(root,evidence/'writable_paths.json'))
+    guard('entitlements',lambda:entitlements_scan(root,evidence/'entitlements.json'))
+    guard('embedded_secrets',lambda:secret_material_scan(root,evidence/'embedded_secrets.json'))
     if info:guard('usage_descriptions',lambda:usage_descriptions(info))
     if info and info.parent.suffix=='.app':guard('ios_info_plist',lambda:ios_info_plist(info.parent))
     if xcpriv:guard('privacy_manifest',lambda:privacy_manifest(xcpriv))

@@ -71,3 +71,18 @@ def test_mac_persistence_and_usage_descriptions_are_coverage_touches():
     byc = {t['control']: t for t in touches}
     assert byc['MASVS-PLATFORM']['status'] == 'in_progress'
     assert 'MASVS-PRIVACY' in byc
+
+
+def test_url_scheme_entitlement_and_secret_candidates():
+    hyps, _ = derive({
+        'ios_info_plist': ('E1', _res({'url_types': [{'CFBundleURLSchemes': ['demoapp', 'demo-oauth']}]})),
+        'entitlements': ('E2', _res({'items': [{'path': 'Demo.app/Demo.entitlements', 'entitlements': {
+            'keychain-access-groups': ['ABCDE.*'],
+            'com.apple.developer.associated-domains': ['applinks:*'],
+            'get-task-allow': True}}]})),
+        'embedded_secrets': ('E3', _res({'items': [{'path': 'Demo.app/config.plist', 'kinds': ['aws_access_key_id']}]})),
+    })
+    classes = sorted(h['class'] for h in hyps)
+    assert classes == ['CUSTOM_URL_SCHEME', 'DEBUGGABLE_BINARY', 'EMBEDDED_SECRET_MATERIAL', 'OVERBROAD_ENTITLEMENT', 'OVERBROAD_ENTITLEMENT']
+    assert all(h['status'] == 'discovered' for h in hyps)
+    assert next(h for h in hyps if h['class'] == 'EMBEDDED_SECRET_MATERIAL')['severity'] == 'medium'

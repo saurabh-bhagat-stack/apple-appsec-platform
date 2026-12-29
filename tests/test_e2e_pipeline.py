@@ -39,10 +39,13 @@ def _build_ipa() -> bytes:
         'CFBundleSupportedPlatforms': ['iPhoneOS'],
         'NSAppTransportSecurity': {'NSAllowsArbitraryLoads': True},
     })
+    ents = plistlib.dumps({'keychain-access-groups': ['TEAMID.*'], 'get-task-allow': True})
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('Payload/Demo.app/Info.plist', info)
         z.writestr('Payload/Demo.app/Documents/session.txt', 'auth_token=abc123 session=xyz789\n')
+        z.writestr('Payload/Demo.app/Demo.entitlements', ents)
+        z.writestr('Payload/Demo.app/config.json', '{"aws":"AKIAABCDEFGHIJKLMNOP"}')
     return buf.getvalue()
 
 
@@ -63,6 +66,9 @@ def test_full_pipeline_ipa_to_validated_finding_and_report():
     ats = next((h for h in hyps if h['class'] == 'ATS_ARBITRARY_LOADS'), None)
     assert ats is not None and ats['status'] == 'discovered'
     assert any(h['class'] == 'INSECURE_LOCAL_STORAGE' for h in hyps)   # session.txt scan fired
+    assert any(h['class'] == 'OVERBROAD_ENTITLEMENT' for h in hyps)    # wildcard keychain-access-groups
+    assert any(h['class'] == 'DEBUGGABLE_BINARY' for h in hyps)        # get-task-allow
+    assert any(h['class'] == 'EMBEDDED_SECRET_MATERIAL' for h in hyps) # AKIA key in config.json
     assert ats['evidence_ids'] and ats['evidence_ids'] != '[]'         # ios_info_plist evidence attached
 
     cov = {x['control']: x for x in c.get(f'/api/assessments/{aid}/coverage').json()['data']}
