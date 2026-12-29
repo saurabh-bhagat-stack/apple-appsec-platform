@@ -665,7 +665,7 @@ async def agent_smoke(aid:str,x:AgentSmokeRequest):
 
 
 from backend.app.recovery import recover_interrupted
-from backend.app.checkpoints import ios_login_checkpoint,mac_install_checkpoint
+from backend.app.checkpoints import ios_login_checkpoint,mac_install_checkpoint,device_capture_for
 from backend.app.provider_checks import google_maps_geocode_key,firebase_auth_config
 register(ToolDefinition('google_maps_key_check','1.0','Validate tested Google Maps API key behavior',True,True),google_maps_geocode_key)
 register(ToolDefinition('firebase_auth_config_check','1.0','Validate tested Firebase Identity Toolkit configuration',True,True),firebase_auth_config)
@@ -834,18 +834,23 @@ def _validate_open(aid):
             status,gates=evaluate_hypothesis(h,ev,scope)
             c.execute('UPDATE hypotheses SET status=?,reason=?,updated_at=? WHERE id=?',(status,'; '.join(f'{g.gate}:{g.reason}' for g in gates),now(),h['id']))
 
-def finalize(aid,rid,state):
+def finalize(aid,rid,state,paused=False):
     with conn() as c:
         seed_coverage(c,aid)                                         # COVERAGE_REVIEW
         rows=c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,)).fetchall()
-        findings=correlate_hypotheses(_hyp_dicts(rows))              # CORRELATE (validated only)
+        findings=correlate_hypotheses(_hyp_dicts(rows))              # CORRELATE (validated only) — always runs
         for f in findings:
             c.execute('INSERT OR REPLACE INTO findings VALUES(?,?,?,?,?,?,?,?)',(f['id'],aid,f['title'],f['severity'],'validated',f['description'],json.dumps(f['evidence_ids']),now()))
-        c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('complete','COMPLETE',now(),rid))
-        c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('complete',now(),aid))
-        state.phase='COMPLETE';state.status='complete'
+        if paused:                                                   # unresolved leads await human device/analyst capture
+            c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('paused','WAIT_CHECKPOINT',now(),rid))
+            c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('awaiting_evidence',now(),aid))
+            state.phase='WAIT_CHECKPOINT';state.status='paused'
+        else:
+            c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('complete','COMPLETE',now(),rid))
+            c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('complete',now(),aid))
+            state.phase='COMPLETE';state.status='complete'
         c.execute('INSERT OR REPLACE INTO graph_states VALUES(?,?,?,?)',(rid,aid,state.to_json(),now()))
-    emit(aid,'run.state','Assessment loop complete',{'run_id':rid,'findings':len(findings)})
+    emit(aid,'run.state','Assessment loop paused for human evidence capture' if paused else 'Assessment loop complete',{'run_id':rid,'findings':len(findings),'awaiting_capture':bool(paused)})
 
 def _run_status(rid):
     with conn() as c:r=c.execute('SELECT status FROM runs WHERE id=?',(rid,)).fetchone()
@@ -949,7 +954,26 @@ async def agent_loop_core(aid,rid,runtime):
         r=await _work((lambda c,cand=cand:assemble_candidate_context(c,a,cand,state,getattr(runtime,'usage',None),profile)),work)
         if r=='return':return
         if r=='halt':finalize(aid,rid,state);return
-    finalize(aid,rid,state)
+    finalize(aid,rid,state,paused=bool(_raise_device_checkpoints(aid,rid)))
+
+def _raise_device_checkpoints(aid,rid):
+    """For every still-open static candidate whose class can only be proven by a device/analyst capture and
+    that has no checkpoint yet, create a 'waiting' checkpoint spelling out the capture. Returns the count."""
+    raised=0
+    with conn() as c:
+        open_c=[dict(x) for x in c.execute("SELECT * FROM hypotheses WHERE assessment_id=? AND target_id IS NULL AND status IN ('discovered','needs_work','unvalidated')",(aid,))]
+        have={r['hypothesis_id'] for r in c.execute("SELECT hypothesis_id FROM checkpoints WHERE assessment_id=? AND hypothesis_id IS NOT NULL",(aid,))}
+    for h in open_c:
+        if h['id'] in have:continue
+        spec=device_capture_for(h['class'])
+        if not spec:continue
+        facts=json.loads(h['facts']) if h['facts'] else {}
+        cpid=uid('CHK')
+        instr=json.dumps({'reason':spec['title'],'required_evidence':facts.get('required_evidence'),'steps':spec['steps'],'captures':spec['captures'],'hypothesis_class':h['class']})
+        with conn() as c:c.execute('INSERT INTO checkpoints(id,assessment_id,run_id,hypothesis_id,kind,title,instructions,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',(cpid,aid,rid,h['id'],spec['kind'],spec['title'],instr,'waiting',now(),now()))
+        emit(aid,'checkpoint.required',spec['title'],{'checkpoint_id':cpid,'hypothesis_id':h['id'],'hypothesis_class':h['class'],'captures':spec['captures'],'run_id':rid})
+        raised+=1
+    return raised
 
 async def agent_loop(aid,rid):
     with conn() as c:a=c.execute('SELECT model FROM assessments WHERE id=?',(aid,)).fetchone()

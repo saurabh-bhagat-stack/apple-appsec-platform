@@ -278,3 +278,39 @@ def test_upload_rejects_oversized_artifact(monkeypatch):
     aid = c.post('/api/assessments', json={'name': 'big', 'environment': 'uat'}).json()['data']['id']
     r = c.post(f'/api/assessments/{aid}/artifacts', files={'file': ('x.ipa', b'0123456789ABCDEF')})
     assert r.status_code == 413
+
+
+def test_unresolved_static_candidate_auto_raises_device_checkpoint():
+    _register_dummy()
+    aid, rid = _static_only_assessment()
+    c.put(f'/api/assessments/{aid}/scope', json={'targets': []})
+    cid = _static_candidate(aid, klass='INSECURE_LOCAL_STORAGE')
+    # the model finishes WITHOUT producing device evidence -> candidate stays needs_work
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime([_rt('finish_phase')])))
+    # a device checkpoint was auto-raised for the unresolved lead, with capture instructions
+    cps = c.get(f'/api/assessments/{aid}/checkpoints').json()['data']
+    mine = [x for x in cps if x['hypothesis_id'] == cid]
+    assert len(mine) == 1
+    import json
+    instr = json.loads(mine[0]['instructions'])
+    assert instr['hypothesis_class'] == 'INSECURE_LOCAL_STORAGE' and instr['steps'] and instr['captures']
+    # the run paused for human capture rather than completing
+    run = c.get(f'/api/assessments/{aid}/runs').json()['data'][0]
+    assert run['status'] == 'paused'
+
+
+def test_no_checkpoint_for_validated_candidate():
+    _register_dummy()
+    aid, rid = _static_only_assessment()
+    c.put(f'/api/assessments/{aid}/scope', json={'targets': []})
+    cid = _static_candidate(aid, klass='ATS_ARBITRARY_LOADS')
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime([
+        _rt('run_tool', tool_name='dummy_probe', typed_arguments={}),
+        _rt('update_hypothesis', typed_arguments={'hypothesis_id': cid, 'facts': {
+            'reproduction': 'steps', 'confirmed_impact': 'cleartext creds', 'realistic_attacker_path': 'on-path',
+            'client_reproducible': 'yes', 'impact': {'security_control_bypass': True}}}),
+        _rt('finish_phase')])))
+    # validated -> becomes a finding, and NO checkpoint is raised for it
+    cps = [x for x in c.get(f'/api/assessments/{aid}/checkpoints').json()['data'] if x['hypothesis_id'] == cid]
+    assert cps == []
+    assert any(f for f in c.get(f'/api/assessments/{aid}/findings').json()['data'])
