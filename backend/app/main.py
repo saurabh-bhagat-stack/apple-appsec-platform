@@ -613,6 +613,13 @@ def register_device(aid:str,x:DeviceReg):
     with conn() as c:c.execute('INSERT OR REPLACE INTO devices VALUES(?,?,?,?,?,?)',(aid,x.host,x.ssh_user,h,x.bundle_id,now()))
     return {'data':{'host':x.host,'ssh_user':x.ssh_user,'bundle_id':x.bundle_id,'registered':True}}
 
+@app.get('/api/assessments/{aid}/device')
+def get_device(aid:str):
+    """Registered-device metadata for the UI (never the password — that lives only in the vault)."""
+    with conn() as c:d=c.execute('SELECT host,ssh_user,bundle_id,created_at FROM devices WHERE assessment_id=?',(aid,)).fetchone()
+    if not d:return {'data':{'registered':False}}
+    return {'data':{'registered':True,'host':d['host'],'ssh_user':d['ssh_user'],'bundle_id':d['bundle_id'],'created_at':d['created_at']}}
+
 # ---------- Stage 1: MCP server registry (configure external MCP connectors from the UI) ----------
 class McpServerReg(BaseModel):
     name:str; url:str; transport:str='http'; token:str|None=None; enabled:bool=True; token_env:str=''
@@ -773,6 +780,11 @@ def _pf_port_free(port):
     except Exception:return True
 
 def _pf_frida_host():
+    # The runtime tools use the Python frida BINDINGS (import frida), not the CLI, so report those first —
+    # the CLI may be absent from the server's PATH even when the bindings (and the device) work fine.
+    try:
+        import frida;return getattr(frida,'__version__',None) or 'installed'
+    except Exception:pass
     if not shutil.which('frida'):return None
     try:return (subprocess.run(['frida','--version'],capture_output=True,text=True,timeout=8).stdout or '').strip() or None
     except Exception:return None
@@ -803,9 +815,18 @@ def _pf_reachable(url):
     except Exception:return False
 
 def _pf_usb_ids():
-    if not shutil.which('idevice_id'):return None
-    try:return [x for x in (subprocess.run(['idevice_id','-l'],capture_output=True,text=True,timeout=5).stdout or '').split() if x.strip()]
-    except Exception:return None
+    ids=[]
+    if shutil.which('idevice_id'):
+        try:ids=[x for x in (subprocess.run(['idevice_id','-l'],capture_output=True,text=True,timeout=5).stdout or '').split() if x.strip()]
+        except Exception:ids=[]
+    if ids:return ids
+    # fall back to the frida bindings (what the device tools actually use) so a USB device still shows
+    try:
+        import frida
+        d=frida.get_usb_device(timeout=3)
+        return [getattr(d,'id',None) or 'usb']
+    except Exception:
+        return ids or None
 
 def _pf_gather_device(host,user,pw,bundle):
     out={'device_registered':True,'device_who':f'{user}@{host}','bundle':bundle or ''}
