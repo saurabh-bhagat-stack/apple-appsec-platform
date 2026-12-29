@@ -476,6 +476,8 @@ with conn() as c:
       "CREATE TABLE IF NOT EXISTS devices(assessment_id TEXT PRIMARY KEY,host TEXT,ssh_user TEXT,secret_handle TEXT,bundle_id TEXT,created_at TEXT)",
       "CREATE TABLE IF NOT EXISTS mcp_servers(id TEXT PRIMARY KEY,name TEXT,transport TEXT,url TEXT,secret_handle TEXT,enabled INTEGER,last_status TEXT,tool_count INTEGER,created_at TEXT)"]:
         c.execute(sql)
+with conn() as c:
+    _ensure_col(c,'mcp_servers','tools_json','TEXT')   # cached tools/list (names+schemas) from the last test
 
 # ---------- Phase 0: device registration + environment readiness (preflight) ----------
 import socket as _socket
@@ -549,13 +551,65 @@ def test_mcp_server(sid:str):
         except KeyError:token_expired=True   # vault is in-memory; cleared on restart -> re-save the token
     res=probe(row['url'],token=token,transport=row['transport'])
     status='connected' if res.get('ok') else 'failed'
+    tools_json=json.dumps(res.get('tools_full')) if res.get('ok') and res.get('tools_full') else None
     with conn() as c:
-        c.execute('UPDATE mcp_servers SET last_status=?,tool_count=? WHERE id=?',(status,res.get('tool_count'),sid))
+        if tools_json is not None:
+            c.execute('UPDATE mcp_servers SET last_status=?,tool_count=?,tools_json=? WHERE id=?',(status,res.get('tool_count'),tools_json,sid))
+        else:
+            c.execute('UPDATE mcp_servers SET last_status=?,tool_count=? WHERE id=?',(status,res.get('tool_count'),sid))
     safe={'ok':res.get('ok'),'tool_count':res.get('tool_count'),'server_name':res.get('server_name'),
           'server_version':res.get('server_version'),'protocol':res.get('protocol'),'variant':res.get('variant'),
           'tools':res.get('tools'),'error':res.get('error')}   # token is never echoed back
     if token_expired:safe['note']='token handle expired (server restarted) — re-save the token'
     return {'data':safe}
+
+# ---------- Stage 2: expose enabled MCP servers' tools to the agent via a gated bridge tool ----------
+import functools as _functools
+from backend.app.tool_registry import register as _register_tool, ToolDefinition as _ToolDef
+from backend.app import mcp_bridge as _mcp_bridge
+
+def _mcp_resolve(server:str):
+    """Resolve an ENABLED mcp server by name or id -> (url, token, transport). Token from the vault."""
+    with conn() as c:
+        row=c.execute('SELECT url,transport,secret_handle,enabled FROM mcp_servers WHERE (name=? OR id=?)',(server,server)).fetchone()
+    if not row or not row['enabled']:return None
+    token=None
+    if row['secret_handle']:
+        try:token=VAULT.get(row['secret_handle'])
+        except KeyError:token=None
+    return (row['url'],token,row['transport'])
+
+# one bridge tool; privilege 'mcp' gates it to MCP-authorizing profiles; mutations are possible (active scan)
+_register_tool(_ToolDef('mcp_call','1.0','Invoke a tool on a registered MCP server (e.g. Burp scan/send/proxy-history)',False,False,'mcp','non_idempotent_mutation'),
+               _functools.partial(_mcp_bridge.mcp_call,resolver=_mcp_resolve))
+
+def mcp_tool_catalog(full=False):
+    """Enabled MCP servers and their cached tools, for the UI (names/descriptions) and the agent context
+    (full=True also lists each tool's input property names so the model can form arguments)."""
+    out=[]
+    with conn() as c:
+        rows=c.execute('SELECT name,url,tools_json,enabled,last_status FROM mcp_servers WHERE enabled=1 ORDER BY created_at').fetchall()
+    for r in rows:
+        tools=[]
+        if r['tools_json']:
+            try:tools=json.loads(r['tools_json'])
+            except Exception:tools=[]
+        items=[]
+        for t in tools:
+            item={'name':t.get('name'),'description':t.get('description')}
+            if full:
+                sch=t.get('input_schema') or {}
+                item['input']=sorted((sch.get('properties') or {}).keys()) if isinstance(sch,dict) else []
+                item['required']=sch.get('required') if isinstance(sch,dict) else None
+            items.append(item)
+        entry={'server':r['name'],'last_status':r['last_status'],'tools':items}
+        if not full:entry['url']=r['url']
+        out.append(entry)
+    return out
+
+@app.get('/api/mcp-tools')
+def list_mcp_tools():
+    return {'data':mcp_tool_catalog()}
 
 def _pf_port_free(port):
     try:s=_socket.socket();s.settimeout(0.3);r=s.connect_ex(('127.0.0.1',int(port)));s.close();return r!=0
@@ -977,12 +1031,22 @@ def resolve_args(d,target,transport):
         return tool_schemas.build_network_args(name,args,target,transport)
     return args
 
+_MCP_CALL_ARGSPEC={'server':{'type':'str','required':True},'tool':{'type':'str','required':True},'arguments':{'type':'dict','required':False,'default':{}}}
+def _arg_spec(name):
+    return _MCP_CALL_ARGSPEC if name=='mcp_call' else tool_schemas.model_arg_spec(name)
+def _tools_block(tools):
+    return [{'name':t['name'],'description':t['description'],'side_effect_class':t['side_effect_class'],'args':_arg_spec(t['name'])} for t in tools]
+def _mcp_block(tools):
+    """When mcp_call is offered, give the model the callable (server,tool) catalog so it can target it."""
+    if not any(t['name']=='mcp_call' for t in tools):return None
+    return mcp_tool_catalog(full=True) or None
+
 def assemble_context(c,a,target,state,usage,profile):
     open_h=[{'id':r['id'],'class':r['class'],'claim':r['claim'],'status':r['status']} for r in c.execute("SELECT id,class,claim,status FROM hypotheses WHERE assessment_id=? AND status IN ('open','discovered','needs_work','unvalidated')",(a['id'],))]
     ev=[redact_text(r['summary'] or '') for r in c.execute('SELECT summary FROM evidence WHERE assessment_id=? ORDER BY created_at DESC LIMIT 15',(a['id'],))]
     gaps=[r['control'] for r in c.execute("SELECT control FROM coverage WHERE assessment_id=? AND status='untested'",(a['id'],))]
     tools=capabilities.tools_for(target['kind'],profile)
-    return {'application_profile':{'environment':a['environment']},'confirmed_target':{'id':target['id'],'url':target['url'],'host':target['host'],'kind':target['kind']},'open_hypotheses':open_h,'recent_evidence':ev,'coverage_gaps':gaps,'allowed_tools':[{'name':t['name'],'description':t['description'],'side_effect_class':t['side_effect_class'],'args':tool_schemas.model_arg_spec(t['name'])} for t in tools],'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
+    return {'application_profile':{'environment':a['environment']},'confirmed_target':{'id':target['id'],'url':target['url'],'host':target['host'],'kind':target['kind']},'open_hypotheses':open_h,'recent_evidence':ev,'coverage_gaps':gaps,'allowed_tools':_tools_block(tools),'mcp_tools':_mcp_block(tools),'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
 
 def _hyp_dicts(rows):
     out=[]
@@ -1000,7 +1064,7 @@ def assemble_candidate_context(c,a,cand,state,usage,profile):
       'instruction':'Try to produce this candidate\'s required_evidence with an allowed tool, then update_hypothesis using the SAME hypothesis_id and set facts.reproduction, facts.confirmed_impact, facts.realistic_attacker_path, facts.client_reproducible (and facts.impact) once demonstrated. If validation needs a device, runtime state or human action, request a human_checkpoint. If it is expected behavior or not a real issue, close_hypothesis.',
       'open_hypotheses':[{'id':r['id'],'class':r['class'],'claim':r['claim'],'status':r['status']} for r in c.execute("SELECT id,class,claim,status FROM hypotheses WHERE assessment_id=? AND status IN ('open','discovered','needs_work','unvalidated')",(a['id'],))],
       'recent_evidence':ev,'coverage_gaps':gaps,
-      'allowed_tools':[{'name':t['name'],'description':t['description'],'side_effect_class':t['side_effect_class'],'args':tool_schemas.model_arg_spec(t['name'])} for t in tools],
+      'allowed_tools':_tools_block(tools),'mcp_tools':_mcp_block(tools),
       'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
 
 def _upsert_hypothesis(aid,target,d,target_evidence,closed=False,default_hid=None):

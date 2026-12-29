@@ -1,13 +1,12 @@
-"""Generic MCP client used to TEST a configured MCP server from the platform (Stage 1: connectivity +
-tool count). Pure httpx (already a dep). It supports two dialects over one URL and auto-detects which:
+"""Generic MCP client. Supports two dialects over one HTTP URL and auto-detects which:
 
-  * "standard"        - MCP Streamable HTTP with an initialize handshake (the legacy Burp extension on
-                        9876 and most servers).
-  * "burp-stateless"  - Burp Suite Pro's *built-in* MCP (9877): no initialize; every call carries an
+  * "standard"        - MCP Streamable HTTP with an initialize handshake (legacy Burp ext on 9876, most servers).
+  * "burp-stateless"  - Burp Suite Pro's built-in MCP (9877): no initialize; every call carries an
                         `Mcp-Method` header and the handshake fields inside `params._meta`.
 
-Protocol version is negotiated from the server's -32022 "supported" list. Tokens are passed in, never
-logged. Never raises; returns {ok, tool_count, server_name, protocol, variant, tools[], error}."""
+probe() opens/pings a server and lists its tools (with schemas). call_tool() invokes one tool. Protocol
+version is negotiated from the server's -32022 "supported" list. Tokens are passed in, never logged.
+Neither function raises; both return a dict with an `ok`/`error` shape."""
 from __future__ import annotations
 import json
 import httpx
@@ -20,8 +19,7 @@ _NS = 'io.modelcontextprotocol/'   # Burp stateless _meta namespace
 def _parse(text: str, content_type: str | None) -> list[dict]:
     """Return every JSON-RPC object in a response body (plain JSON, or SSE 'data:' frames)."""
     objs: list[dict] = []
-    ct = (content_type or '').lower()
-    if 'text/event-stream' not in ct:
+    if 'text/event-stream' not in (content_type or '').lower():
         try:
             return [json.loads(text)]
         except Exception:
@@ -36,103 +34,148 @@ def _parse(text: str, content_type: str | None) -> list[dict]:
     return objs
 
 
-def _first(objs: list[dict], key: str):
+def _first(objs, key):
     return next((o for o in objs if key in o), None)
 
-
-def _err(objs: list[dict]) -> dict | None:
+def _err(objs):
     o = _first(objs, 'error')
     return o.get('error') if o else None
 
-
-def _supported(err: dict | None) -> list[str]:
+def _supported(err):
     return ((err or {}).get('data') or {}).get('supported') or []
 
-
-def _tools_from(objs: list[dict]) -> list:
-    for o in objs:
-        res = o.get('result') or {}
-        if 'tools' in res:
-            return res['tools'] or []
-    return []
+def _result(objs):
+    o = _first(objs, 'result')
+    return (o.get('result') if o else None) or {}
 
 
-def probe(url: str, token: str | None = None, transport: str = 'http', timeout: float = 10.0,
-          _transport=None) -> dict:
-    """Open/ping an MCP server, list its tools, and report the outcome. `_transport` is for tests."""
+def _headers(token, extra=None):
+    h = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'}
+    if token:
+        h['Authorization'] = f'Bearer {token}'
+    if extra:
+        h.update(extra)
+    return h
+
+
+def _client(timeout, _transport):
+    kw = {'timeout': timeout, 'follow_redirects': True}
+    if _transport is not None:
+        kw['transport'] = _transport
+    return httpx.Client(**kw)
+
+
+def _detect(client, url, token):
+    """Negotiate dialect + protocol version via an initialize attempt.
+    Returns (variant, session_id, protocol, server_info, error). variant in {'standard','burp-stateless'}."""
+    def init(ver):
+        return client.post(url, headers=_headers(token),
+                           content=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+                               'params': {'protocolVersion': ver, 'capabilities': {}, 'clientInfo': _CLIENT_INFO}}))
+    r = init(_PREFERRED_PROTOCOL)
+    if r.status_code == 401:
+        return (None, None, None, None, 'unauthorized (401) — token missing or wrong')
+    objs = _parse(r.text, r.headers.get('content-type'))
+    err = _err(objs)
+    negotiated = _PREFERRED_PROTOCOL
+    if err and err.get('code') == -32022 and _supported(err):
+        negotiated = _supported(err)[0]
+    if err and 'initialize handshake' in (err.get('message') or ''):
+        return ('burp-stateless', None, negotiated, {}, None)        # stateless dialect; no session
+    if err and err.get('code') == -32022:                            # standard server on another version: retry
+        r = init(negotiated)
+        objs = _parse(r.text, r.headers.get('content-type'))
+        err = _err(objs)
+    if err:
+        return (None, None, None, None, err.get('message', 'initialize failed'))
+    if r.status_code >= 400:
+        return (None, None, None, None, f'HTTP {r.status_code}')
+    res = _result(objs)
+    sid = r.headers.get('mcp-session-id')
+    # standard servers want notifications/initialized before further calls
+    ph = {'MCP-Protocol-Version': res.get('protocolVersion') or negotiated}
+    if sid:
+        ph['Mcp-Session-Id'] = sid
+    client.post(url, headers=_headers(token, ph),
+                content=json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
+    return ('standard', sid, res.get('protocolVersion') or negotiated, res.get('serverInfo') or {}, None)
+
+
+def _std_headers(token, sid, proto):
+    extra = {'MCP-Protocol-Version': proto}
+    if sid:
+        extra['Mcp-Session-Id'] = sid
+    return _headers(token, extra)
+
+def _stateless_params(proto, extra):
+    meta = {_NS + 'protocolVersion': proto, _NS + 'clientCapabilities': {}, _NS + 'clientInfo': _CLIENT_INFO}
+    return {'_meta': meta, **extra}
+
+
+def _rpc(client, url, token, variant, sid, proto, method, params):
+    """Issue one JSON-RPC method in whichever dialect, returning parsed objects."""
+    if variant == 'burp-stateless':
+        extra = {'Mcp-Method': method, 'Mcp-Protocol-Version': proto}
+        if 'name' in params:                              # tools/call also needs the tool name as a header
+            extra['Mcp-Name'] = params['name']
+        r = client.post(url, headers=_headers(token, extra),
+                        content=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method,
+                                            'params': _stateless_params(proto, params)}))
+    else:
+        r = client.post(url, headers=_std_headers(token, sid, proto),
+                        content=json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': method, 'params': params}))
+    return r, _parse(r.text, r.headers.get('content-type'))
+
+
+def probe(url, token=None, transport='http', timeout=10.0, _transport=None) -> dict:
+    """Open/ping an MCP server and list its tools (name/description/inputSchema)."""
     if transport != 'http':
         return {'ok': False, 'error': f'unsupported transport {transport!r} (only http in Stage 1)'}
-    base = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'}
-    if token:
-        base['Authorization'] = f'Bearer {token}'
-
-    def post(client, method, body, extra=None):
-        h = dict(base)
-        if extra:
-            h.update(extra)
-        return client.post(url, headers=h, content=json.dumps(body))
-
     try:
-        kw = {'timeout': timeout, 'follow_redirects': True}
-        if _transport is not None:
-            kw['transport'] = _transport
-        with httpx.Client(**kw) as client:
-            # ---- try the standard initialize handshake first ----
-            def init(ver):
-                return post(client, 'initialize',
-                            {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
-                             'params': {'protocolVersion': ver, 'capabilities': {}, 'clientInfo': _CLIENT_INFO}})
-            r = init(_PREFERRED_PROTOCOL)
-            if r.status_code == 401:
-                return {'ok': False, 'error': 'unauthorized (401) — token missing or wrong'}
-            objs = _parse(r.text, r.headers.get('content-type'))
-            err = _err(objs)
-            stateless = bool(err and 'initialize handshake' in (err.get('message') or ''))
-            negotiated = _PREFERRED_PROTOCOL
-            if err and err.get('code') == -32022 and _supported(err):
-                negotiated = _supported(err)[0]
-                if not stateless:                       # standard server on a different version: retry
-                    r = init(negotiated)
-                    objs = _parse(r.text, r.headers.get('content-type'))
-                    err = _err(objs)
-
-            if not stateless and not err and r.status_code < 400:
-                # ---- standard path: finish handshake, list tools ----
-                result = (_first(objs, 'result') or {}).get('result') or {}
-                sid = r.headers.get('mcp-session-id')
-                ph = {'MCP-Protocol-Version': result.get('protocolVersion') or negotiated}
-                if sid:
-                    ph['Mcp-Session-Id'] = sid
-                post(client, 'notifications/initialized', {'jsonrpc': '2.0', 'method': 'notifications/initialized'}, ph)
-                r2 = post(client, 'tools/list', {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}}, ph)
-                tools = _tools_from(_parse(r2.text, r2.headers.get('content-type')))
-                srv = result.get('serverInfo') or {}
-                return {'ok': True, 'variant': 'standard', 'tool_count': len(tools),
-                        'server_name': srv.get('name'), 'server_version': srv.get('version'),
-                        'protocol': result.get('protocolVersion') or negotiated,
-                        'tools': [t.get('name') for t in tools[:50]]}
-
-            # ---- Burp stateless path: Mcp-Method header + handshake fields in params._meta ----
-            def stateless_list(ver):
-                meta = {_NS + 'protocolVersion': ver, _NS + 'clientCapabilities': {}, _NS + 'clientInfo': _CLIENT_INFO}
-                return post(client, 'tools/list',
-                            {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {'_meta': meta}},
-                            {'Mcp-Method': 'tools/list', 'Mcp-Protocol-Version': ver})
-            r = stateless_list(negotiated)
-            objs = _parse(r.text, r.headers.get('content-type'))
-            err = _err(objs)
-            if err and err.get('code') == -32022 and _supported(err):   # negotiate version once
-                negotiated = _supported(err)[0]
-                r = stateless_list(negotiated)
-                objs = _parse(r.text, r.headers.get('content-type'))
-                err = _err(objs)
+        with _client(timeout, _transport) as client:
+            variant, sid, proto, srv, err = _detect(client, url, token)
             if err:
-                return {'ok': False, 'error': err.get('message', 'tools/list failed')}
-            if r.status_code >= 400:
-                return {'ok': False, 'error': f'HTTP {r.status_code}'}
-            tools = _tools_from(objs)
-            return {'ok': True, 'variant': 'burp-stateless', 'tool_count': len(tools),
-                    'server_name': 'Burp (built-in MCP)', 'protocol': negotiated,
-                    'tools': [t.get('name') for t in tools[:50]]}
+                return {'ok': False, 'error': err}
+            r, objs = _rpc(client, url, token, variant, sid, proto, 'tools/list', {})
+            e = _err(objs)
+            if e and e.get('code') == -32022 and _supported(e):      # stateless version re-negotiation
+                proto = _supported(e)[0]
+                r, objs = _rpc(client, url, token, variant, sid, proto, 'tools/list', {})
+                e = _err(objs)
+            if e:
+                return {'ok': False, 'error': e.get('message', 'tools/list failed')}
+            tools = _result(objs).get('tools') or []
+            full = [{'name': t.get('name'), 'description': t.get('description'),
+                     'input_schema': t.get('inputSchema') or t.get('input_schema')} for t in tools]
+            return {'ok': True, 'variant': variant, 'tool_count': len(tools),
+                    'server_name': (srv or {}).get('name') or ('Burp (built-in MCP)' if variant == 'burp-stateless' else None),
+                    'server_version': (srv or {}).get('version'), 'protocol': proto,
+                    'tools': [t['name'] for t in full[:50]], 'tools_full': full[:100]}
+    except Exception as e:
+        return {'ok': False, 'error': f'{type(e).__name__}: {e}'}
+
+
+def call_tool(url, tool, arguments=None, token=None, transport='http', timeout=30.0, _transport=None) -> dict:
+    """Invoke one tool by name. Returns {ok, content, structured, raw, error}."""
+    if transport != 'http':
+        return {'ok': False, 'error': f'unsupported transport {transport!r}'}
+    try:
+        with _client(timeout, _transport) as client:
+            variant, sid, proto, srv, err = _detect(client, url, token)
+            if err:
+                return {'ok': False, 'error': err}
+            params = {'name': tool, 'arguments': arguments or {}}
+            r, objs = _rpc(client, url, token, variant, sid, proto, 'tools/call', params)
+            e = _err(objs)
+            if e and e.get('code') == -32022 and _supported(e):
+                proto = _supported(e)[0]
+                r, objs = _rpc(client, url, token, variant, sid, proto, 'tools/call', params)
+                e = _err(objs)
+            if e:
+                return {'ok': False, 'error': e.get('message', 'tools/call failed')}
+            res = _result(objs)
+            return {'ok': not res.get('isError', False), 'content': res.get('content'),
+                    'structured': res.get('structuredContent'), 'raw': res,
+                    'error': 'tool reported isError' if res.get('isError') else None}
     except Exception as e:
         return {'ok': False, 'error': f'{type(e).__name__}: {e}'}

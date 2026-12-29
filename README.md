@@ -106,6 +106,14 @@ The model used for runs is chosen under **Models** (provider + model; set one as
 assessments use that default. Providers: Ollama (runnable) and MLX (listing only until its inference
 adapter is wired). Default model `qwen3-14b:40k`.
 
+**External tools (MCP).** Register MCP servers under **Connectors** (e.g. Burp Suite Pro's built-in MCP
+at `http://127.0.0.1:9877/mcp`); the client auto-detects standard vs Burp's stateless dialect. The agent
+can then invoke their tools via the gated `mcp_call` bridge (tokens stay in the vault, resolved
+server-side). This is **opt-in per engagement** via the capability profile: `authorized_external_mcp`
+(Burp etc.), `authorized_device_runtime` (on-device Frida), or `authorized_full_runtime` (both). For
+device traffic capture, set the device's HTTP proxy to the host's Burp listener (`*:8083`) and trust the
+Burp CA; the Frida `ssl_unpin` recipe handles pinning.
+
 ## Using it
 
 Open <http://127.0.0.1:8765>:
