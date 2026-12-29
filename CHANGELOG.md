@@ -1,4 +1,6 @@
 # Changelog
+## 0.37.1
+- UI fixes: dashboard/overview/connector cards no longer show a large empty gap (the flex-column card rule stopped h3/p margins from collapsing and the blanket margin-top:auto pushed the status pill and button to the bottom). Equal-height + bottom-aligned buttons are now scoped to the Models grid only, where they belong. Switching assessment tabs now shows a brief 'Loading…' placeholder instead of the previous tab's stale content while the next tab fetches (noticeable on Readiness, whose preflight shells out to the model check).
 ## 0.37.0
 - MCP connectors can bind their token to an **environment variable** (`token_env`): the app stores only the variable NAME, and re-seeds the in-memory vault from the live environment on every startup. Set once (e.g. `export BURP_MCP_TOKEN=...` where the server launches) and a static token like Burp's auto-reloads across restarts with no re-entry — the value is still never written to disk. New `POST /api/mcp-servers/{id}/token-env`, a 'Use env var' control on each connector card, and a 'Token env var' field on Add server. Manual per-restart re-save remains for rotating/one-off tokens.
 ## 0.36.0
