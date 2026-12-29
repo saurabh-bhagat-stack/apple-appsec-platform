@@ -107,3 +107,22 @@ def test_resolver_and_catalog(monkeypatch):
     # disabled -> resolver returns None
     c.post(f'/api/mcp-servers/{sid}/toggle')
     assert main._mcp_resolve('Burp X') is None
+
+
+# ---- re-save token endpoint (no duplicate server, replaces vault handle) ----
+def test_set_mcp_token_endpoint():
+    r = c.post('/api/mcp-servers', json={'name': 'ReTok', 'url': 'http://127.0.0.1:9999/mcp', 'token': None})
+    sid = r.json()['data']['id']
+    assert r.json()['data']['has_token'] is False
+    # set a token
+    assert c.post(f'/api/mcp-servers/{sid}/token', json={'token': 'tok-A'}).json()['data']['ok'] is True
+    row = next(s for s in c.get('/api/mcp-servers').json()['data'] if s['id'] == sid)
+    assert row['has_token'] is True
+    # re-save replaces the handle but keeps one server (no duplicate)
+    before = [s['id'] for s in c.get('/api/mcp-servers').json()['data']]
+    assert c.post(f'/api/mcp-servers/{sid}/token', json={'token': 'tok-B'}).json()['data']['ok'] is True
+    after = [s['id'] for s in c.get('/api/mcp-servers').json()['data']]
+    assert before == after  # same servers, no duplicate created
+    # empty token rejected, unknown id 404
+    assert c.post(f'/api/mcp-servers/{sid}/token', json={'token': '  '}).status_code == 400
+    assert c.post('/api/mcp-servers/nope/token', json={'token': 'x'}).status_code == 404

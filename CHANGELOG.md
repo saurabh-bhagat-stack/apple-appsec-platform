@@ -1,4 +1,6 @@
 # Changelog
+## 0.36.0
+- MCP connectors can now **re-save a bearer token** without recreating the server: new `POST /api/mcp-servers/{id}/token` and a 'Re-save token' control on each connector card. Previously the only way to supply a token was 'Add server', which created a duplicate (the cause of an earlier 401 on the stale row). The token stays in the in-memory vault only — never persisted — so it must be re-saved after a server restart; the connector test already flags this.
 ## 0.35.0
 - Assessment screen restructured around the engagement workflow. A header bar carries the primary **Run full assessment** action plus a `⋯` menu for the secondary/rare actions (Generate report, run a single stage, delete). Navigation is grouped by phase — Overview / Setup (Build · Scope · Readiness) / Run (Activity · Checkpoints · Budget) / Results (Findings · Hypotheses · Evidence · Coverage) / Log (Audit) — instead of eleven flat tabs.
 - New **Overview** landing summarises build, authorization (profile + scope), targets, last run, findings by severity and coverage, with a next-step hint and the primary action.

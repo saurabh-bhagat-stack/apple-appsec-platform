@@ -576,6 +576,8 @@ def register_device(aid:str,x:DeviceReg):
 # ---------- Stage 1: MCP server registry (configure external MCP connectors from the UI) ----------
 class McpServerReg(BaseModel):
     name:str; url:str; transport:str='http'; token:str|None=None; enabled:bool=True
+class McpTokenUpdate(BaseModel):
+    token:str
 
 def _mcp_public(r):
     return {'id':r['id'],'name':r['name'],'transport':r['transport'],'url':r['url'],
@@ -616,6 +618,20 @@ def toggle_mcp_server(sid:str):
         newv=0 if row['enabled'] else 1
         c.execute('UPDATE mcp_servers SET enabled=? WHERE id=?',(newv,sid))
     return {'data':{'enabled':bool(newv)}}
+
+@app.post('/api/mcp-servers/{sid}/token')
+def set_mcp_token(sid:str, x:McpTokenUpdate):
+    # Re-provision a connector's bearer token into the in-memory vault without
+    # creating a duplicate server. The token is never persisted to disk; after a
+    # restart it must be re-saved (the vault is cleared). Replaces any old handle.
+    if not x.token.strip():raise HTTPException(400,'token is required')
+    with conn() as c:
+        row=c.execute('SELECT secret_handle FROM mcp_servers WHERE id=?',(sid,)).fetchone()
+        if not row:raise HTTPException(404,'mcp server not found')
+        if row['secret_handle']:VAULT.delete(row['secret_handle'])
+        h=VAULT.put(x.token,'mcp-token')
+        c.execute('UPDATE mcp_servers SET secret_handle=? WHERE id=?',(h,sid))
+    return {'data':{'ok':True}}
 
 @app.post('/api/mcp-servers/{sid}/test')
 def test_mcp_server(sid:str):
