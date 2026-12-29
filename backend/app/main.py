@@ -582,6 +582,54 @@ def target_tls(aid:str,x:TargetCheckRequest):
     if not t:raise HTTPException(403,'target not active')
     return {'data':tls_certificate(t['url']).model_dump()}
 
+@app.post('/api/assessments/{aid}/targets/{tid}/web-scan')
+async def target_web_scan(aid:str,tid:str):
+    """Passive HTTP/CORS/TLS probe of a confirmed target -> candidate hypotheses (target-scoped) + coverage."""
+    import httpx
+    from urllib.parse import urlparse
+    from backend.app import net_hypotheses
+    with conn() as c:
+        t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(tid,aid)).fetchone()
+        a=c.execute('SELECT transport FROM assessments WHERE id=?',(aid,)).fetchone()
+    if not t:raise HTTPException(403,'target not active')
+    tr=json.loads((a['transport'] if a else None) or '{}');proxy=tr.get('proxy_url') if tr.get('mode')=='burp' else None;verify=tr.get('verify_tls',True)
+    url=t['url'];probes={}
+    def _save(kind,facts):
+        p=ASSESS/aid/'evidence'/'raw'/f'{uid("WEB")}.json';p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(facts,indent=2,default=str));eid=uid('EV')
+        with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'web-{kind}',redact_text(f'{kind} on {t["host"]}'),str(p),sha256(p),now()))
+        return eid
+    try:
+        async with httpx.AsyncClient(proxy=proxy,verify=verify,follow_redirects=False,timeout=20) as cl:r=await cl.get(url)
+        hf={'url':url,'is_https':urlparse(url).scheme=='https','status':r.status_code,'headers':dict(r.headers),'set_cookie':r.headers.get_list('set-cookie')}
+        probes['http']=(_save('http',hf),hf)
+    except Exception as e:emit(aid,'error','web-scan http failed',{'error':str(e)})
+    try:
+        cr=await cors_check(url,proxy,verify)
+        if cr.facts:probes['cors']=(_save('cors',cr.facts),cr.facts)
+    except Exception as e:emit(aid,'error','web-scan cors failed',{'error':str(e)})
+    try:
+        tz=tls_certificate(url)
+        if tz.facts:probes['tls']=(_save('tls',tz.facts),tz.facts)
+    except Exception as e:emit(aid,'error','web-scan tls failed',{'error':str(e)})
+    hyps,touches=net_hypotheses.derive(probes);created=[]
+    with conn() as c:
+        seed_coverage(c,aid)
+        for h in hyps:
+            hid=uid('HYP');req='; '.join(h['facts'].get('required_evidence') or [])
+            c.execute('INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(hid,aid,h['class'],h['claim'],h['status'],'Candidate from passive web scan; required evidence: '+req,now(),now(),json.dumps(h['facts']),json.dumps(h['evidence_ids']),tid,h['severity'],h['claim']))
+            created.append((hid,h))
+        agg={}
+        for tch in touches:
+            cur=agg.setdefault(tch['control'],{'status':'reviewed','ev':set(),'lim':set()})
+            if tch['status']=='in_progress':cur['status']='in_progress'
+            cur['ev'].update(tch['evidence_ids']);cur['lim'].add(tch['limitations'])
+        for control,v in agg.items():
+            row=c.execute('SELECT evidence_ids FROM coverage WHERE assessment_id=? AND control=?',(aid,control)).fetchone()
+            prev=set(json.loads(row['evidence_ids']) if row and row['evidence_ids'] else [])
+            c.execute('UPDATE coverage SET status=?,evidence_ids=?,limitations=? WHERE assessment_id=? AND control=?',(v['status'],json.dumps(sorted(prev|v['ev'])),' '.join(sorted(v['lim'])),aid,control))
+    for hid,h in created:emit(aid,'hypothesis.created',f"{h['class']}: {h['claim']}",{'hypothesis_id':hid,'severity':h['severity'],'status':h['status'],'target_id':tid})
+    return {'data':{'target_id':tid,'candidate_hypotheses':len(created),'probes':sorted(probes.keys())}}
+
 
 from backend.app.ios_runtime import keychain_copy_commands,validate_keychain_set
 from backend.app.hermes_cache import register_toolchain as hermes_register_toolchain,resolve as hermes_resolve

@@ -265,3 +265,9 @@ def test_checkpoints_and_budget_endpoints_serve_ui():
     b = c.get(f'/api/assessments/{aid}/budgets').json()['data']
     assert 'usage' in b and 'limits' in b and 'exhausted' in b
     assert c.get(f'/api/assessments/{aid}/full-report').status_code == 200  # GET now serves the full PDF
+
+
+def test_web_scan_requires_active_target():
+    aid, tid, rid = _new_assessment_with_active_target()
+    # unknown target id -> refused, no network performed
+    assert c.post(f'/api/assessments/{aid}/targets/NOPE/web-scan').status_code == 403
