@@ -21,6 +21,8 @@ class GraphState:
     status:str='running'
     last_error:dict|None=None
     usage:dict|None=None
+    recent_observations:list|None=None   # rolling redacted digests of what recent tools actually returned
+    chain:list|None=None                 # ordered step ledger for the current objective (tool + reason + key_facts)
     def to_json(self):return json.dumps(asdict(self))
     @classmethod
     def from_json(cls,s):return cls(**json.loads(s))

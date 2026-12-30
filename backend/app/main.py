@@ -1255,12 +1255,37 @@ def _mcp_block(tools):
     if not any(t['name']=='mcp_call' for t in tools):return None
     return mcp_tool_catalog(full=True) or None
 
+def _digest_result(name,result):
+    """Compact, redacted digest of a tool result so the model can reason from what the tool actually
+    returned (not merely that it ran) and chain its next step on it. Reads the ToolResult shape
+    (status/facts/limitations) and falls back to stringifying any other dict."""
+    r=result if isinstance(result,dict) else {'value':result}
+    facts=r.get('facts') if isinstance(r.get('facts'),dict) else ({} if isinstance(r.get('facts'),(list,str,int,float)) else {k:v for k,v in r.items() if k not in ('status','limitations','artifacts')})
+    key=redact_text(json.dumps(facts,default=str))[:1600]
+    lim=[redact_text(str(x))[:300] for x in (r.get('limitations') or [])][:6]
+    return {'tool':name,'status':r.get('status','ok'),'key_facts':key,'limitations':lim}
+
+def _record_observation(state,name,d,result):
+    """Append a redacted digest to the rolling recent_observations and the current-objective chain, so
+    the next model turn can see — and build on — what this tool produced."""
+    dig=_digest_result(name,result);dig['objective']=(d.objective or '')[:160]
+    state.recent_observations=((state.recent_observations or [])+[dig])[-8:]
+    chain=state.chain or []
+    chain.append({'step':len(chain)+1,'kind':'tool','tool':name,'why':(d.concise_reason or d.objective or '')[:160],'status':dig['status'],'key_facts':dig['key_facts'][:700]})
+    state.chain=chain[-14:]
+
+def _record_reason(state,action,d):
+    """Record a reasoning step (hypothesis update/close) in the current-objective chain."""
+    chain=state.chain or []
+    chain.append({'step':len(chain)+1,'kind':'reason','action':action,'why':(d.evidence_interpretation or d.concise_reason or d.objective or '')[:200]})
+    state.chain=chain[-14:]
+
 def assemble_context(c,a,target,state,usage,profile):
     open_h=[{'id':r['id'],'class':r['class'],'claim':r['claim'],'status':r['status']} for r in c.execute("SELECT id,class,claim,status FROM hypotheses WHERE assessment_id=? AND status IN ('open','discovered','needs_work','unvalidated')",(a['id'],))]
     ev=[redact_text(r['summary'] or '') for r in c.execute('SELECT summary FROM evidence WHERE assessment_id=? ORDER BY created_at DESC LIMIT 15',(a['id'],))]
     gaps=[r['control'] for r in c.execute("SELECT control FROM coverage WHERE assessment_id=? AND status='untested'",(a['id'],))]
     tools=capabilities.tools_for(target['kind'],profile)
-    return {'application_profile':{'environment':a['environment']},'confirmed_target':{'id':target['id'],'url':target['url'],'host':target['host'],'kind':target['kind']},'open_hypotheses':open_h,'recent_evidence':ev,'coverage_gaps':gaps,'allowed_tools':_tools_block(tools),'mcp_tools':_mcp_block(tools),'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
+    return {'application_profile':{'environment':a['environment']},'confirmed_target':{'id':target['id'],'url':target['url'],'host':target['host'],'kind':target['kind']},'open_hypotheses':open_h,'recent_evidence':ev,'recent_observations':(state.recent_observations or [])[-6:],'chain_so_far':(state.chain or []),'coverage_gaps':gaps,'allowed_tools':_tools_block(tools),'mcp_tools':_mcp_block(tools),'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
 
 def _hyp_dicts(rows):
     out=[]
@@ -1277,7 +1302,7 @@ def assemble_candidate_context(c,a,cand,state,usage,profile):
       'candidate':{'id':cand['id'],'class':cand['class'],'claim':cand['claim'],'required_evidence':facts.get('required_evidence'),'observation':facts.get('observation'),'severity':cand['severity']},
       'instruction':'Try to produce this candidate\'s required_evidence with an allowed tool, then update_hypothesis using the SAME hypothesis_id and set facts.reproduction, facts.confirmed_impact, facts.realistic_attacker_path, facts.client_reproducible (and facts.impact) once demonstrated. If validation needs a device, runtime state or human action, request a human_checkpoint. If it is expected behavior or not a real issue, close_hypothesis.',
       'open_hypotheses':[{'id':r['id'],'class':r['class'],'claim':r['claim'],'status':r['status']} for r in c.execute("SELECT id,class,claim,status FROM hypotheses WHERE assessment_id=? AND status IN ('open','discovered','needs_work','unvalidated')",(a['id'],))],
-      'recent_evidence':ev,'coverage_gaps':gaps,
+      'recent_evidence':ev,'recent_observations':(state.recent_observations or [])[-6:],'chain_so_far':(state.chain or []),'coverage_gaps':gaps,
       'allowed_tools':_tools_block(tools),'mcp_tools':_mcp_block(tools),
       'previous_attempts':(state.completed_tool_fingerprints or [])[-20:],'remaining_budget':(usage.__dict__ if usage else {})}
 
@@ -1405,6 +1430,7 @@ async def agent_loop_core(aid,rid,runtime):
                     with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'tool-{d.tool_name}',redact_text(f"{d.tool_name} on {work['target']['host']}"),str(path),sha256(path),now()))
                     emit(aid,'evidence.created',f'{d.tool_name} completed',{'evidence_id':eid,'fingerprint':res['fingerprint']})
                     evidence_list.append(eid);state.completed_tool_fingerprints.append(res['fingerprint'])
+                    _record_observation(state,d.tool_name,d,res.get('result'))   # feed the tool's actual output back to the next turn
                     u=getattr(runtime,'usage',None)
                     if u:
                         u.tool_attempts=getattr(u,'tool_attempts',0)+1
@@ -1413,12 +1439,12 @@ async def agent_loop_core(aid,rid,runtime):
                     emit(aid,'error',f'Tool {d.tool_name} failed',{'error':str(e)})
             state.phase='OBSERVE';_persist();return 'continue'
         if d.action in ('update_hypothesis','close_hypothesis'):
-            _upsert_hypothesis(aid,work['target'],d,evidence_list,closed=(d.action=='close_hypothesis'),default_hid=work.get('default_hid'));state.phase='REASON';_persist();return 'continue'
+            _upsert_hypothesis(aid,work['target'],d,evidence_list,closed=(d.action=='close_hypothesis'),default_hid=work.get('default_hid'));_record_reason(state,d.action,d);state.phase='REASON';_persist();return 'continue'
         if d.action=='finish_phase':return 'finish'
         return 'continue'
     async def _work(ctx_builder,work):
         """Run decision cycles for one work item (a target or a candidate). Returns 'return'/'halt'/'done'."""
-        evidence_list=[];state.phase='HYPOTHESIZE';state.current_objective=work['label'];state.loop_iteration+=1;_persist()
+        evidence_list=[];state.phase='HYPOTHESIZE';state.current_objective=work['label'];state.loop_iteration+=1;state.chain=[];_persist()
         attempts=0
         while attempts<cap:
             attempts+=1
