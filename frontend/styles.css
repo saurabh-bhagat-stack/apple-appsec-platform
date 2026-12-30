@@ -44,3 +44,6 @@ p{margin:.5em 0}
 .wiznav{display:flex;justify-content:space-between;margin-top:14px}
 .wiznote{color:#9a6b00}
 .wizauthz{margin-top:10px;background:#f7fafd}
+.pipebar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:6px 0}
+.pipestage{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--border,#2a3344);border-radius:8px}
+.pipesep{color:var(--muted,#8894a7);font-weight:700}

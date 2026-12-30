@@ -465,15 +465,45 @@ def _auto_scope(aid):
     emit(aid,'scope.confirmed',f'Auto-scoped {n} discovered target(s) active from the pre-authorized host allowlist',{'hosts':hosts,'active':n})
     return n
 
+from backend.app import pipeline as _pipeline
+
+def _effective_mode(aid):
+    """The assessment's current mode after any bypass fall-through (effective_mode), falling back to the
+    chosen mode, then '' (legacy → full pipeline). Read fresh so a mid-run mode drop is honoured."""
+    with conn() as c:r=c.execute('SELECT mode,effective_mode FROM assessments WHERE id=?',(aid,)).fetchone()
+    return (r['effective_mode'] or r['mode'] or '') if r else ''
+
+def _tool_meta(name):
+    for d in catalog():
+        if d['name']==name:return (d.get('privilege') or ''),bool(d.get('network'))
+    return '',False
+
+def _tool_allowed_in_mode(aid,name):
+    """Pipeline-stage gate: a tool may run only if its stage is in the assessment's effective mode."""
+    pv,nw=_tool_meta(name);return _pipeline.tool_allowed(name,_effective_mode(aid),pv,nw)
+
+def _emit_pipeline_plan(aid,mode,eff):
+    stages=_pipeline.plan(mode,eff)
+    label=' → '.join(s['stage']+('' if s['status']=='enabled' else f"({s['status']})") for s in stages)
+    emit(aid,'pipeline.plan',f'Pipeline ({eff or "all"} mode): {label}',{'mode':mode,'effective_mode':eff,'stages':stages})
+
 async def _orchestrate(aid):
-    """One autonomous pass: static discovery + deep static, apply any pre-authorized scope, then the agent loop.
-    When the assessment was NOT pre-authorized, it still stops at the scope gate — that decision stays with the human."""
+    """One autonomous pass: static discovery + deep static, apply any pre-authorized scope, then the agent loop,
+    SEQUENCED by the staged pipeline — the effective mode decides how far down we go (static → system →
+    runtime → dynamic). Static mode stops after the static stage; the per-tool mode gate keeps the agent's
+    device/traffic tools to the stages the mode allows. When NOT pre-authorized, it still stops at the scope
+    gate — that decision stays with the human."""
     try:
+        mode=_effective_mode(aid)   # chosen mode == effective at the start of a run (unless a prior run dropped it)
         if not _static_done(aid):
             rid=uid('RUN');t=now()
             with conn() as c:c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PASSIVE_RECON','Profile application and discover targets',t,t))
-            await asyncio.to_thread(passive_worker,aid,rid)   # discover URL targets from the build
-            await deep_passive(aid)                           # deep static + candidate hypotheses
+            await asyncio.to_thread(passive_worker,aid,rid)   # discover URL targets from the build (static stage)
+            await deep_passive(aid)                           # deep static + candidate hypotheses (static stage)
+        eff=_effective_mode(aid);_emit_pipeline_plan(aid,mode,eff)
+        # static-only mode: the pipeline ends at the static stage — no device or traffic stages run
+        if _pipeline.stages_for(eff)==['static']:
+            emit(aid,'run.state','Static mode — pipeline complete at the static stage (build-only; no device or traffic). Review findings & candidates.',{});return
         # if pre-authorized up front, apply the declared host scope to the freshly discovered targets (no human stop)
         with conn() as c:sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
         if sv and (sv['scope_version'] or 0)>=1:_auto_scope(aid)
@@ -499,6 +529,8 @@ async def run_full(aid:str):
     if not has_art:return {'data':{'status':'needs_artifact','message':'Upload a build first, then Run full assessment.'}}
     if running:return {'data':{'status':'running','message':'A run is already in progress — see Activity.'}}
     if _static_done(aid):   # static already ran: answer the gate synchronously so the user knows the next action
+        if _pipeline.stages_for(_effective_mode(aid))==['static']:
+            return {'data':{'status':'static_complete','message':'Static mode: static analysis is complete — review findings & candidates. No device or traffic stages run in this mode.'}}
         active,cand,scoped,tg=_run_gate(aid)
         if not (active or (cand and scoped)):
             if (not scoped) and (cand or tg):
@@ -510,6 +542,23 @@ async def run_full(aid:str):
 @app.get('/api/assessments/{aid}/coverage')
 def get_coverage(aid:str):
     with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM coverage WHERE assessment_id=?',(aid,))]}
+
+@app.get('/api/assessments/{aid}/pipeline')
+def pipeline_status(aid:str):
+    """The staged pipeline for this assessment: the chosen + effective mode, and per-stage status
+    (done | enabled | dropped | excluded). 'done' = that stage has produced evidence; static counts the
+    url-scan evidence, the device/dynamic stages count tool evidence mapped to their stage."""
+    with conn() as c:
+        a=c.execute('SELECT mode,effective_mode FROM assessments WHERE id=?',(aid,)).fetchone()
+        if not a:raise HTTPException(404,'assessment not found')
+        mode=a['mode'] or '';eff=a['effective_mode'] or mode
+        static_done=bool(c.execute("SELECT 1 FROM evidence WHERE assessment_id=? AND kind='artifact-url-scan'",(aid,)).fetchone())
+        kinds=[r['kind'][5:] for r in c.execute("SELECT DISTINCT kind FROM evidence WHERE assessment_id=? AND kind LIKE 'tool-%'",(aid,)).fetchall()]
+    done={'static'} if static_done else set()
+    for name in kinds:
+        pv,nw=_tool_meta(name);done.add(_pipeline.stage_of_tool(name,pv,nw))
+    stages=[{'stage':s['stage'],'status':s['status'],'done':s['stage'] in done} for s in _pipeline.plan(mode,eff)]
+    return {'data':{'mode':mode,'effective_mode':eff,'stages':stages}}
 
 @app.post('/api/assessments/{aid}/reports')
 def create_report(aid:str):
@@ -1604,6 +1653,9 @@ async def agent_loop_core(aid,rid,runtime):
                 _checkpoint(f'{d.side_effect_class} action requires confirmation',work,{'tool':d.tool_name});return 'return'
             if not capabilities.tool_permitted(d.tool_name or '',work['target']['kind'],profile):
                 emit(aid,'error',f'Tool not permitted by profile: {d.tool_name}',{'profile':profile})
+            elif not _tool_allowed_in_mode(aid,d.tool_name or ''):
+                _pv,_nw=_tool_meta(d.tool_name or '');_stg=_pipeline.stage_of_tool(d.tool_name or '',_pv,_nw)
+                emit(aid,'pipeline.skip',f'{d.tool_name} skipped — {_stg} stage is not in the {_effective_mode(aid) or "current"} mode',{'tool':d.tool_name,'stage':_stg})
             else:
                 try:
                     args=resolve_args(d,work['target'],transport,aid);res=await invoke_registered_tool(d.tool_name,args,allowed_scope=True)

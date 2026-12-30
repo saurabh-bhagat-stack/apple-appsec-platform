@@ -187,7 +187,7 @@ architecture changes.
 - [x] Device readiness checklist (auto-detect + auto-heal + green/amber/red). Identity auto-detected over SSH (model/iOS/name/UDID); `POST /preflight/heal` runs safe fixes (start frida-server) then re-checks; level is mode-aware (traffic engine required only for Full Live). *(0.47.0)*
 - [x] `frida-ps -Uia` app detection + picker. `GET /device/apps` lists installed apps (Frida bindings), `PUT /device/bundle` sets the target; "Detect installed apps" picker on the wizard Device step, Device tab and Readiness tab. *(0.48.0)*
 - [x] Bypass-failure handling: fall to mode below + record defense as a finding. Pure `bypass.py` classifies failed `ssl_unpin`/`jb_bypass` recipes; `effective_mode` column + `apply_bypass_failure` record an informational finding + coverage gap and drop the mode (auto in the run loop; `POST /bypass-failure` manual, covers `frida_attach`); header shows `effective: <mode> ↓`. *(0.49.0)* — staged pipeline still reads `effective_mode` to gate phases (next).
-- [ ] Staged pipeline: static → system → runtime → dynamic, gated by mode.
+- [x] Staged pipeline: static → system → runtime → dynamic, gated by mode. Pure `pipeline.py` maps tools→stages and modes→stages; the run reads `effective_mode` (honours bypass drops), Static stops after static, the agent loop gates each tool by its stage, `GET /pipeline` + an Overview Pipeline card show per-stage status. *(0.50.0)*
 - [ ] Coverage ledger (prove completeness).
 - [ ] Candidate auto-resolution: web-search + device proof before reporting as unconfirmed.
 - [ ] Internet-search guardrail: identifiers only, never values.
