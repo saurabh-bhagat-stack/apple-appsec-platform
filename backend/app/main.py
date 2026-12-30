@@ -165,41 +165,67 @@ async def upload_artifact(aid:str,file:UploadFile=File(...)):
     typ,platform=detect_type(safe); arid=uid('ART')
     with conn() as c:c.execute('INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?)',(arid,aid,typ,str(dst),sha256(dst),dst.stat().st_size,platform,now()))
     emit(aid,'artifact.ingested',f'Artifact ingested: {safe}',{'artifact_id':arid,'type':typ,'platform':platform})
+    run_id=_start_static_pass(aid)   # auto-kick background static analysis so scope populates on its own
     with conn() as c:r=c.execute('SELECT * FROM artifacts WHERE id=?',(arid,)).fetchone()
-    return {'data':rowdict(r)}
+    d=rowdict(r); d['analysis_run_id']=run_id
+    return {'data':d}
 
 @app.get('/api/assessments/{aid}/artifacts')
 def artifacts(aid:str):
     with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]}
 
+@app.get('/api/assessments/{aid}/analysis')
+def analysis_status(aid:str):
+    """Background static-analysis status for the wizard/overview: running | done | failed | idle,
+    plus discovered-target and candidate counts so the scope list can be shown as it fills in."""
+    with conn() as c:
+        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
+        r=c.execute("SELECT status FROM runs WHERE assessment_id=? AND phase='STATIC_ANALYSIS' ORDER BY created_at DESC LIMIT 1",(aid,)).fetchone()
+        tg=c.execute('SELECT COUNT(*) n FROM targets WHERE assessment_id=?',(aid,)).fetchone()['n']
+        cand=c.execute('SELECT COUNT(*) n FROM hypotheses WHERE assessment_id=? AND target_id IS NULL',(aid,)).fetchone()['n']
+        arts=c.execute('SELECT COUNT(*) n FROM artifacts WHERE assessment_id=?',(aid,)).fetchone()['n']
+    return {'data':{'status':(r['status'] if r else 'idle'),'targets':tg,'candidates':cand,'artifacts':arts}}
+
+def _discover_targets(aid):
+    """Extract URL candidates from each artifact's bytes -> targets (deduped) + an 'artifact-url-scan'
+    evidence row per artifact. No run/scope/checkpoint mutation. Returns count of NEW targets added."""
+    import re
+    from urllib.parse import urlparse
+    with conn() as c: arts=[dict(r) for r in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]
+    urls=[]
+    for ar in arts:
+        pth=Path(ar['path']); out=ASSESS/aid/'evidence'/'raw'/f"{ar['id']}_strings.txt"; data=''
+        if pth.stat().st_size<50*1024*1024:
+            try:data=pth.read_bytes().decode('utf-8','ignore')
+            except:data=''
+        found=sorted(set(re.findall(r'https?://[^\s"\'<>]+',data)))[:500]
+        urls += [(u,ar['id']) for u in found]
+        out.write_text('\n'.join(found),errors='ignore')
+        evid=uid('EV')
+        with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(evid,aid,'artifact-url-scan',f'{len(found)} URL candidates from {pth.name}',str(out),sha256(out),now()))
+        emit(aid,'evidence.created',f'URL scan completed for {pth.name}',{'evidence_id':evid,'count':len(found)})
+    new=0
+    with conn() as c:
+        existing={x[0] for x in c.execute('SELECT url FROM targets WHERE assessment_id=?',(aid,))}
+        for u,src in urls:
+            if u in existing:continue
+            existing.add(u); z=urlparse(u); tid=uid('TGT')
+            c.execute('INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source) VALUES(?,?,?,?,?,?,?)',(tid,aid,u,z.hostname or '',z.path or '/','graphql' if 'graphql' in u.lower() else 'http',src))
+            new+=1
+    return new
+
 def passive_worker(aid,runid):
     try:
         emit(aid,'run.state','Passive analysis started',{'run_id':runid})
-        with conn() as c: arts=[dict(r) for r in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]
-        urls=[]
-        for ar in arts:
-            pth=Path(ar['path']); out=ASSESS/aid/'evidence'/'raw'/f"{ar['id']}_strings.txt"
-            data=''
-            if pth.stat().st_size<50*1024*1024:
-                try:data=pth.read_bytes().decode('utf-8','ignore')
-                except:data=''
-            import re
-            found=sorted(set(re.findall(r'https?://[^\s"\'<>]+',data)))[:500]
-            urls += [(u,ar['id']) for u in found]
-            out.write_text('\n'.join(found),errors='ignore')
-            evid=uid('EV');
-            with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(evid,aid,'artifact-url-scan',f'{len(found)} URL candidates from {pth.name}',str(out),sha256(out),now()))
-            emit(aid,'evidence.created',f'URL scan completed for {pth.name}',{'evidence_id':evid,'count':len(found)})
-        from urllib.parse import urlparse
+        _discover_targets(aid)
         with conn() as c:
-            for u,src in urls:
-                z=urlparse(u); tid=uid('TGT'); c.execute('INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source) VALUES(?,?,?,?,?,?,?)',(tid,aid,u,z.hostname or '',z.path or '/', 'graphql' if 'graphql' in u.lower() else 'http',src))
+            total=c.execute('SELECT COUNT(*) n FROM targets WHERE assessment_id=?',(aid,)).fetchone()['n']
             sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
             authorized=bool(sv) and (sv['scope_version'] or 0)>=1
-            # Only stop for a human scope decision when NEW network targets were discovered
-            # AND the engagement was not already authorized up front. No targets, or an
-            # already-authorized assessment, proceeds without re-asking.
-            need_scope=bool(urls) and not authorized
+            # Only stop for a human scope decision when network targets exist AND the engagement
+            # was not already authorized up front. No targets, or an already-authorized assessment,
+            # proceeds without re-asking.
+            need_scope=bool(total) and not authorized
             if need_scope:
                 c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid));c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('paused','WAIT_SCOPE',now(),runid))
             else:
@@ -207,10 +233,39 @@ def passive_worker(aid,runid):
         if need_scope:
             emit(aid,'checkpoint.required','Confirm discovered targets for active testing',{'run_id':runid})
         else:
-            emit(aid,'run.state',f'Passive discovery complete — {len(urls)} network target(s) found',{'run_id':runid,'count':len(urls)})
+            emit(aid,'run.state',f'Passive discovery complete — {total} network target(s) found',{'run_id':runid,'count':total})
     except Exception as e:
         with conn() as c:c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('failed',now(),runid))
         emit(aid,'error',str(e),{'run_id':runid})
+
+def static_pass_worker(aid,runid):
+    """Background static pass used by auto-analysis on upload: discovery (fast) then deep static
+    (exhaustive). Tracked by a run row so the UI can show progress and run-full won't redo it."""
+    try:
+        emit(aid,'run.state','Static analysis started',{'run_id':runid})
+        _discover_targets(aid)
+        with conn() as c:total=c.execute('SELECT COUNT(*) n FROM targets WHERE assessment_id=?',(aid,)).fetchone()['n']
+        emit(aid,'run.state',f'Discovery complete — {total} target(s); deep static running',{'run_id':runid,'targets':total})
+        cand=_deep_static(aid)
+        with conn() as c:
+            sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
+            authorized=bool(sv) and (sv['scope_version'] or 0)>=1
+            if not authorized:c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid))
+            c.execute('UPDATE runs SET status=?,phase=?,updated_at=? WHERE id=?',('done','STATIC_ANALYSIS',now(),runid))
+        emit(aid,'run.state',f'Static analysis complete — {total} target(s), {cand} candidate(s)',{'run_id':runid,'targets':total,'candidates':cand})
+    except Exception as e:
+        with conn() as c:c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('failed',now(),runid))
+        emit(aid,'error',f'static analysis failed: {e}',{'run_id':runid})
+
+def _start_static_pass(aid):
+    """Kick off the background static pass unless one is already running or there are no artifacts.
+    Returns the new run id, or None. Must be called from within the running event loop."""
+    with conn() as c:
+        if not c.execute('SELECT 1 FROM artifacts WHERE assessment_id=?',(aid,)).fetchone():return None
+        if c.execute("SELECT 1 FROM runs WHERE assessment_id=? AND phase='STATIC_ANALYSIS' AND status='running'",(aid,)).fetchone():return None
+        rid=uid('RUN');t=now();c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','STATIC_ANALYSIS','Deep static analysis of the build',t,t))
+    asyncio.create_task(asyncio.to_thread(static_pass_worker,aid,rid))
+    return rid
 
 @app.post('/api/assessments/{aid}/passive-analysis')
 async def start_passive(aid:str):
@@ -315,14 +370,15 @@ async def agent_run(aid:str):
         gs=GraphState(assessment_id=aid,run_id=rid,phase='PLAN');c.execute('INSERT OR REPLACE INTO graph_states VALUES(?,?,?,?)',(rid,aid,gs.to_json(),now()))
     asyncio.create_task(agent_loop(aid,rid));return {'data':{'run_id':rid,'status':'running'}}
 
-@app.post('/api/assessments/{aid}/deep-passive-analysis')
-async def deep_passive(aid:str):
-    with conn() as c:arts=[dict(x) for x in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]
-    if not arts:raise HTTPException(400,'no artifacts')
+def _deep_static(aid):
+    """Deep per-artifact static analysis: evidence + candidate hypotheses + coverage touches + target
+    discovery from strings. Returns total candidate count. No run/status mutation (callers own that).
+    Synchronous (analyze_artifact is CPU/IO heavy) — run it in a thread from async contexts."""
     from backend.app import static_hypotheses
+    with conn() as c:arts=[dict(x) for x in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]
     total_candidates=0
     for ar in arts:
-        src=Path(ar['path']); ws=ASSESS/aid/'workspace'/ar['id']; ev=ASSESS/aid/'evidence'/'raw'/ar['id'];results=await asyncio.to_thread(analyze_artifact,src,ws,ev)
+        src=Path(ar['path']); ws=ASSESS/aid/'workspace'/ar['id']; ev=ASSESS/aid/'evidence'/'raw'/ar['id'];results=analyze_artifact(src,ws,ev)
         recorded={}
         for name,res in results.items():
             safe=name.replace(':','_'); out=ev/f'{safe}_result.json';out.parent.mkdir(parents=True,exist_ok=True);out.write_text(json.dumps(res.model_dump(),indent=2));eid=uid('EV')
@@ -361,6 +417,13 @@ async def deep_passive(aid:str):
                         if u in existing:continue
                         z=urlparse(u);c.execute('INSERT INTO targets(id,assessment_id,url,host,base_path,kind,source) VALUES(?,?,?,?,?,?,?)',(uid('TGT'),aid,u,z.hostname or '',z.path or '/','graphql' if 'graphql' in u.lower() else 'http',ar['id']))
             except:pass
+    return total_candidates
+
+@app.post('/api/assessments/{aid}/deep-passive-analysis')
+async def deep_passive(aid:str):
+    with conn() as c:has=bool(c.execute('SELECT 1 FROM artifacts WHERE assessment_id=?',(aid,)).fetchone())
+    if not has:raise HTTPException(400,'no artifacts')
+    total_candidates=await asyncio.to_thread(_deep_static,aid)
     with conn() as c:
         sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
         if not (sv and (sv['scope_version'] or 0)>=1):   # never downgrade an already-authorized assessment back to scope_required

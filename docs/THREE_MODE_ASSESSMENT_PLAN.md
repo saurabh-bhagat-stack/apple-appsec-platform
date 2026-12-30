@@ -181,8 +181,8 @@ architecture changes.
 - [x] Platform selector (iOS / macOS) as wizard screen 0; macOS routes to a reserved stub. *(0.44.0)*
 - [x] Mode selector (Static / On-Device / Full Live) + basics on one screen. *(0.44.0)*
 - [x] Mode drives which screens appear (Device screen hidden in Static). *(0.44.0)*
-- [ ] Build upload triggers background static analysis; wizard doesn't block.
-- [ ] Scope list populates in background; confirmed/edited at Review (or Overview).
+- [x] Build upload triggers background static analysis; wizard doesn't block. *(0.45.0)*
+- [~] Scope list populates in background and is shown at Review *(0.45.0)*; in-wizard confirm/edit still on the Scope tab (next).
 - [ ] Create stops at "ready"; Run is a deliberate user action.
 - [ ] Device readiness checklist (auto-detect + auto-heal + green/amber/red).
 - [ ] `frida-ps -Uia` app detection + picker.
