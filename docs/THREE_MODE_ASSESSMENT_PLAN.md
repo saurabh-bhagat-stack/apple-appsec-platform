@@ -182,7 +182,7 @@ architecture changes.
 - [x] Mode selector (Static / On-Device / Full Live) + basics on one screen. *(0.44.0)*
 - [x] Mode drives which screens appear (Device screen hidden in Static). *(0.44.0)*
 - [x] Build upload triggers background static analysis; wizard doesn't block. *(0.45.0)*
-- [~] Scope list populates in background and is shown at Review *(0.45.0)*; in-wizard confirm/edit still on the Scope tab (next).
+- [x] Scope list populates in background and is shown at Review *(0.45.0)*; targets are confirmable/editable (Active/Passive/Excluded) in-wizard and "Confirm scope" marks it ready, preserving the capability profile. *(0.46.0)*
 - [ ] Create stops at "ready"; Run is a deliberate user action.
 - [ ] Device readiness checklist (auto-detect + auto-heal + green/amber/red).
 - [ ] `frida-ps -Uia` app detection + picker.
