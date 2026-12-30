@@ -560,6 +560,31 @@ def pipeline_status(aid:str):
     stages=[{'stage':s['stage'],'status':s['status'],'done':s['stage'] in done} for s in _pipeline.plan(mode,eff)]
     return {'data':{'mode':mode,'effective_mode':eff,'stages':stages}}
 
+from backend.app import ledger as _ledger
+
+@app.get('/api/assessments/{aid}/ledger')
+def coverage_ledger(aid:str):
+    """File-level coverage ledger: every file in the extracted build, classified by what it is and
+    which static analyzers cover it, so the report can prove completeness (nothing silently ignored).
+    Computed live from each artifact's extracted workspace, so it always reflects the current build."""
+    with conn() as c:
+        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
+        arts=[dict(x) for x in c.execute('SELECT id,path FROM artifacts WHERE assessment_id=?',(aid,))]
+    files=[];extracted=0
+    for ar in arts:
+        ws=ASSESS/aid/'workspace'/ar['id']
+        if not ws.exists():continue
+        extracted+=1
+        for p in ws.rglob('*'):
+            if p.is_symlink() or not p.is_file():continue
+            try:size=p.stat().st_size
+            except Exception:size=0
+            files.append((str(p.relative_to(ws)),size))
+    led=_ledger.build_ledger(files)
+    led['artifacts']=len(arts);led['extracted']=extracted
+    led['entries']=led['entries'][:3000]   # cap payload; summary counts are always over the full set
+    return {'data':led}
+
 @app.post('/api/assessments/{aid}/reports')
 def create_report(aid:str):
     with conn() as c:

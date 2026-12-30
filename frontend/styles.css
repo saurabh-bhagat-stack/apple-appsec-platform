@@ -47,3 +47,7 @@ p{margin:.5em 0}
 .pipebar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:6px 0}
 .pipestage{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--border,#2a3344);border-radius:8px}
 .pipesep{color:var(--muted,#8894a7);font-weight:700}
+.ledtable{width:100%;border-collapse:collapse;margin-top:6px;font-size:12px}
+.ledtable th,.ledtable td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--border,#2a3344);vertical-align:top}
+.ledtable td:first-child{max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,monospace}
+.ledtable tr.led-skipped{background:rgba(220,160,40,.08)}

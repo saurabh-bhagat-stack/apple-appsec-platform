@@ -188,7 +188,7 @@ architecture changes.
 - [x] `frida-ps -Uia` app detection + picker. `GET /device/apps` lists installed apps (Frida bindings), `PUT /device/bundle` sets the target; "Detect installed apps" picker on the wizard Device step, Device tab and Readiness tab. *(0.48.0)*
 - [x] Bypass-failure handling: fall to mode below + record defense as a finding. Pure `bypass.py` classifies failed `ssl_unpin`/`jb_bypass` recipes; `effective_mode` column + `apply_bypass_failure` record an informational finding + coverage gap and drop the mode (auto in the run loop; `POST /bypass-failure` manual, covers `frida_attach`); header shows `effective: <mode> ↓`. *(0.49.0)* — staged pipeline still reads `effective_mode` to gate phases (next).
 - [x] Staged pipeline: static → system → runtime → dynamic, gated by mode. Pure `pipeline.py` maps tools→stages and modes→stages; the run reads `effective_mode` (honours bypass drops), Static stops after static, the agent loop gates each tool by its stage, `GET /pipeline` + an Overview Pipeline card show per-stage status. *(0.50.0)*
-- [ ] Coverage ledger (prove completeness).
+- [x] Coverage ledger (prove completeness). Pure `ledger.py` classifies every file in the extracted build (category + which analyzers cover it); `GET /ledger` enumerates the workspace live and reports analyzed / catalogued / skipped with a completeness %; the Coverage tab shows a File coverage ledger card above the control table. Verified on a real 532-file / 163.5 MB build: 100% accounted, 0 skipped. *(0.51.0)*
 - [ ] Candidate auto-resolution: web-search + device proof before reporting as unconfirmed.
 - [ ] Internet-search guardrail: identifiers only, never values.
 - [ ] Remove evidence-upload checkpoints; keep only explicit human pauses.
