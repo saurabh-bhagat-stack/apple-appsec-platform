@@ -178,9 +178,9 @@ architecture changes.
 
 ## Build order (tick off as built)
 
-- [ ] Platform selector (iOS / macOS) as wizard screen 0; macOS routes to a reserved stub.
-- [ ] Mode selector (Static / On-Device / Full Live) + basics on one screen.
-- [ ] Mode drives which screens appear (Device screen hidden in Static).
+- [x] Platform selector (iOS / macOS) as wizard screen 0; macOS routes to a reserved stub. *(0.44.0)*
+- [x] Mode selector (Static / On-Device / Full Live) + basics on one screen. *(0.44.0)*
+- [x] Mode drives which screens appear (Device screen hidden in Static). *(0.44.0)*
 - [ ] Build upload triggers background static analysis; wizard doesn't block.
 - [ ] Scope list populates in background; confirmed/edited at Review (or Overview).
 - [ ] Create stops at "ready"; Run is a deliberate user action.

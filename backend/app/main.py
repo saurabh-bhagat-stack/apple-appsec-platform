@@ -47,6 +47,8 @@ with conn() as c:
     _ensure_col(c,'assessments','capability_profile',"TEXT DEFAULT 'internal_disposable_uat'")
     _ensure_col(c,'assessments','provider',"TEXT DEFAULT 'ollama'")   # which model provider the run uses
     _ensure_col(c,'assessments','scope_hosts',"TEXT DEFAULT ''")      # pre-authorized in-scope host allowlist (JSON)
+    _ensure_col(c,'assessments','platform',"TEXT DEFAULT 'ios'")       # ios | macos (macos track reserved)
+    _ensure_col(c,'assessments','mode',"TEXT DEFAULT ''")             # static | on_device | full_live (assessment depth)
     for _col in ('facts','evidence_ids','target_id','severity','title'):
         _ensure_col(c,'hypotheses',_col,'TEXT')
 
@@ -72,7 +74,7 @@ def detect_type(name):
     return 'file','unknown'
 
 class AssessmentCreate(BaseModel):
-    name:str=Field(min_length=1,max_length=120); environment:Literal['production','uat','staging','integration','sandbox','unknown']='unknown'; model_name:str=''; provider:str=''; transport:dict[str,Any]={'mode':'direct'}; capability_profile:str='internal_disposable_uat'; scope_hosts:list[str]=[]; preauthorize:bool=False
+    name:str=Field(min_length=1,max_length=120); environment:Literal['production','uat','staging','integration','sandbox','unknown']='unknown'; model_name:str=''; provider:str=''; transport:dict[str,Any]={'mode':'direct'}; capability_profile:str='internal_disposable_uat'; scope_hosts:list[str]=[]; preauthorize:bool=False; platform:str='ios'; mode:str=''
 class ScopeDecision(BaseModel): target_id:str; decision:Literal['active','passive_only','excluded']
 class ScopeConfirm(BaseModel): targets:list[ScopeDecision]; capability_profile:str='internal_disposable_uat'
 class HttpProbe(BaseModel): target_id:str; method:str='GET'; path:str=''; headers:dict[str,str]={}; body:Any=None
@@ -130,9 +132,10 @@ def create_assessment(x:AssessmentCreate):
     prof=(x.capability_profile or 'internal_disposable_uat').strip()
     hosts=[h.strip() for h in x.scope_hosts if h.strip()] if x.preauthorize else []
     status='ready' if x.preauthorize else 'draft'; sv=1 if x.preauthorize else 0   # pre-authorizing is the human scope decision, made up front
-    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,provider,transport,created_at,updated_at,scope_version,capability_profile,scope_hosts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(aid,x.name,x.environment,status,model,prov,transport,t,t,sv,prof,json.dumps(hosts)))
+    plat=(x.platform or 'ios').strip(); amode=(x.mode or '').strip()
+    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,provider,transport,created_at,updated_at,scope_version,capability_profile,scope_hosts,platform,mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(aid,x.name,x.environment,status,model,prov,transport,t,t,sv,prof,json.dumps(hosts),plat,amode))
     (ASSESS/aid/'inputs').mkdir(parents=True); (ASSESS/aid/'evidence'/'raw').mkdir(parents=True); (ASSESS/aid/'evidence'/'redacted').mkdir(parents=True); (ASSESS/aid/'workspace').mkdir(parents=True)
-    emit(aid,'assessment.created','Assessment created')
+    emit(aid,'assessment.created',f'Assessment created ({plat}'+(f' · {amode}' if amode else '')+')',{'platform':plat,'mode':amode})
     if x.preauthorize:emit(aid,'scope.confirmed',f'Pre-authorized at creation (profile {prof}'+(f'; in-scope hosts: {", ".join(hosts)}' if hosts else '; static/artifact assessment only')+')',{'profile':prof,'hosts':hosts})
     with conn() as c:r=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
     return {'data':rowdict(r)}

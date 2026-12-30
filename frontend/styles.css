@@ -30,3 +30,17 @@ p{margin:.5em 0}
 .card p{margin:.4em 0}
 .authz-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:2px 0 6px}
 .authz-cap{margin:0 0 8px;font-size:14px;color:#2b3f57}
+.wizbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:4px 0 14px;font-size:14px}
+.wizstep{color:#5e6b7a;padding:4px 11px;border-radius:14px;background:#eef2f7}
+.wizstep.cur{background:#1d6fe0;color:#fff;font-weight:600}
+.wizstep.done{background:#d7e8d2;color:#2f5721}
+.wizsep{color:#aab4c0}
+.wizcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:8px 0}
+.wizcard{border:1.5px solid #dfe5ec;border-radius:12px;padding:12px 14px;cursor:pointer;background:#fff;transition:border-color .12s,background .12s}
+.wizcard:hover{border-color:#9db6d6}
+.wizcard.sel{border-color:#1d6fe0;background:#f1f6fe}
+.wizcard h3{margin:0 0 4px;font-size:16px}
+.wizcard p{margin:0}
+.wiznav{display:flex;justify-content:space-between;margin-top:14px}
+.wiznote{color:#9a6b00}
+.wizauthz{margin-top:10px;background:#f7fafd}
