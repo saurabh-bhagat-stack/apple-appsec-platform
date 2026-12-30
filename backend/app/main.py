@@ -900,6 +900,12 @@ def _pf_gather_device(host,user,pw,bundle):
     out['ssh_ok']=(not err and 'ok' in so);out['ssh_err']=err or ''
     if not out['ssh_ok']:out['app_listable']=False;return out
     out['jb_kind']='rootless' if 'ROOTLESS' in so else 'rootful';out['jb_prefix']='/var/jb' if 'ROOTLESS' in so else ''
+    ids,_,_=_ssh_pw(host,user,pw,"echo M:$(sysctl -n hw.machine 2>/dev/null);echo V:$(sysctl -n kern.osproductversion 2>/dev/null);echo N:$(scutil --get ComputerName 2>/dev/null || hostname 2>/dev/null)")
+    for ln in (ids or '').splitlines():
+        ln=ln.strip()
+        if ln.startswith('M:'):out['dev_model']=ln[2:].strip() or None
+        elif ln.startswith('V:'):out['dev_ios']=ln[2:].strip() or None
+        elif ln.startswith('N:'):out['dev_name']=ln[2:].strip() or None
     fv,_,_=_ssh_pw(host,user,pw,(out['jb_prefix'] or '')+'/usr/sbin/frida-server --version 2>/dev/null || frida-server --version 2>/dev/null')
     out['frida_device']=(fv.strip() or None);out['app_listable']=True;present=None
     if bundle:
@@ -938,11 +944,51 @@ def gather_preflight(aid):
         else:p.update({'device_registered':True,'ssh_ok':False,'ssh_err':'device credential expired; re-register the device','app_listable':False})
     return p
 
+def _pf_identity(p):
+    return {'model':p.get('dev_model'),'ios':p.get('dev_ios'),'name':p.get('dev_name'),'udid':(p.get('usb_ids') or [None])[0]}
+
+def _heal_start_frida(host,user,pw,prefix):
+    """Start frida-server on the device (idempotent — if already up, grep still finds it). Returns (ok, detail)."""
+    cmd=f"nohup {prefix}/usr/sbin/frida-server >/dev/null 2>&1 & sleep 1; ps ax 2>/dev/null | grep -c '[f]rida-server'"
+    so,rc,err=_ssh_pw(host,user,pw,cmd)
+    try:running=any(int(x.strip())>0 for x in (so or '').splitlines() if x.strip().isdigit())
+    except Exception:running=False
+    return running,('frida-server is running' if running else (err or 'frida-server did not start — confirm it is installed on the device (Sileo/Cydia)'))
+
+_HEAL_EXEC={'start_frida_server':_heal_start_frida}
+
 @app.get('/api/assessments/{aid}/preflight')
 def preflight_endpoint(aid:str):
     with conn() as c:
-        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
-    return {'data':_pf.build_checks(gather_preflight(aid))}
+        row=c.execute('SELECT mode FROM assessments WHERE id=?',(aid,)).fetchone()
+        if not row:raise HTTPException(404,'assessment not found')
+    p=gather_preflight(aid);out=_pf.build_checks(p,(row['mode'] or ''));out['identity']=_pf_identity(p)
+    return {'data':out}
+
+@app.post('/api/assessments/{aid}/preflight/heal')
+def preflight_heal(aid:str):
+    """Attempt the SAFE auto-heal actions plan_heal() selects for the current device state (start
+    frida-server, …), over SSH, then re-gather and return the fresh checklist. User-initiated only."""
+    with conn() as c:
+        row=c.execute('SELECT mode FROM assessments WHERE id=?',(aid,)).fetchone()
+        if not row:raise HTTPException(404,'assessment not found')
+        dev=c.execute('SELECT * FROM devices WHERE assessment_id=?',(aid,)).fetchone()
+    mode=(row['mode'] or '');p=gather_preflight(aid);before=_pf.build_checks(p,mode)['level'];plan=_pf.plan_heal(p,mode);results=[]
+    if plan:
+        pw=None
+        if dev:
+            try:pw=VAULT.get(dev['secret_handle'])
+            except Exception:pw=None
+        prefix=p.get('jb_prefix') or ''
+        for act in plan:
+            fn=_HEAL_EXEC.get(act.key)
+            if pw is None or not dev or not fn:
+                results.append({**act.to_dict(),'ok':False,'detail':'device credential unavailable — re-register the device' if (pw is None or not dev) else 'no executor for this action'})
+            else:
+                ok,detail=fn(dev['host'],dev['ssh_user'],pw,prefix);results.append({**act.to_dict(),'ok':ok,'detail':detail})
+            emit(aid,'preflight.heal',f"{act.label}: {('ok' if results[-1]['ok'] else 'failed')}",{'action':act.key,'ok':results[-1]['ok']})
+    p2=gather_preflight(aid);after=_pf.build_checks(p2,mode);after['identity']=_pf_identity(p2)
+    return {'data':{'before_level':before,'after_level':after['level'],'actions':results,'checks':after}}
 
 class RawRequestImport(BaseModel):
     raw_request:str

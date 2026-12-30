@@ -17,6 +17,12 @@ class Check:
     def to_dict(self): return {'key': self.key, 'label': self.label, 'status': self.status, 'detail': self.detail, 'fix': self.fix}
 
 
+@dataclass
+class HealAction:
+    key: str; label: str; reason: str
+    def to_dict(self): return {'key': self.key, 'label': self.label, 'reason': self.reason}
+
+
 # ---------- pure check builders (status from primitives) ----------
 
 def c_disk(free_gb, writable, data_dir, min_free_gb=2.0):
@@ -128,8 +134,15 @@ RUNTIME_KEYS = {'device_ssh', 'frida_host', 'frida_device', 'app'}
 TRAFFIC_KEYS = {'mitm', 'burp'}
 
 
-def build_checks(p: dict) -> dict:
-    """p: gathered primitives (see gather_preflight). Returns {'level', 'checks':[...]}. Pure/testable."""
+def _traffic_required(mode: str) -> bool:
+    """Live traffic capture (proxy/MITM) is only needed for Full Live; On-Device runs without it.
+    Unknown/empty mode keeps the strict (traffic-required) behaviour so nothing is silently relaxed."""
+    return mode in ('', 'full_live')
+
+
+def build_checks(p: dict, mode: str = '') -> dict:
+    """p: gathered primitives (see gather_preflight). Returns {'level', 'checks':[...]}. Pure/testable.
+    mode drives whether a traffic engine is required for FULL (only Full Live needs one)."""
     checks = [
         c_disk(p.get('free_gb'), p.get('writable', True), p.get('data_dir', '')),
         c_model_pulled(p.get('model', ''), p.get('ollama_models')),
@@ -149,6 +162,22 @@ def build_checks(p: dict) -> dict:
         level = 'BLOCKED'
     else:
         runtime_ready = all(by[k].status == OK for k in RUNTIME_KEYS if k in by)
-        traffic_ready = any(by[k].status == OK for k in TRAFFIC_KEYS if k in by)
-        level = 'FULL' if (runtime_ready and traffic_ready) else 'PARTIAL'
+        if _traffic_required(mode):
+            traffic_ready = any(by[k].status == OK for k in TRAFFIC_KEYS if k in by)
+            level = 'FULL' if (runtime_ready and traffic_ready) else 'PARTIAL'
+        else:
+            level = 'FULL' if runtime_ready else 'PARTIAL'
     return {'level': level, 'checks': [c.to_dict() for c in checks]}
+
+
+def plan_heal(p: dict, mode: str = '') -> list:
+    """Pure: from gathered primitives, list the SAFE auto-heal actions worth attempting on the device.
+    Only reversible/idempotent fixes. The IO executor (main.py) runs them over SSH and re-gathers.
+    Version mismatch and missing installs are NOT auto-healed (they need a human install) — their
+    Check.fix text already says what to do."""
+    actions: list[HealAction] = []
+    reachable = bool(p.get('device_registered')) and bool(p.get('ssh_ok'))
+    if reachable and not p.get('frida_device'):
+        actions.append(HealAction('start_frida_server', 'Start frida-server on device',
+                                  'frida-server is not running on the device — starting it so Frida can attach.'))
+    return actions

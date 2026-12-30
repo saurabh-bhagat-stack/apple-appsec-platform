@@ -184,7 +184,7 @@ architecture changes.
 - [x] Build upload triggers background static analysis; wizard doesn't block. *(0.45.0)*
 - [x] Scope list populates in background and is shown at Review *(0.45.0)*; targets are confirmable/editable (Active/Passive/Excluded) in-wizard and "Confirm scope" marks it ready, preserving the capability profile. *(0.46.0)*
 - [ ] Create stops at "ready"; Run is a deliberate user action.
-- [ ] Device readiness checklist (auto-detect + auto-heal + green/amber/red).
+- [x] Device readiness checklist (auto-detect + auto-heal + green/amber/red). Identity auto-detected over SSH (model/iOS/name/UDID); `POST /preflight/heal` runs safe fixes (start frida-server) then re-checks; level is mode-aware (traffic engine required only for Full Live). *(0.47.0)*
 - [ ] `frida-ps -Uia` app detection + picker.
 - [ ] Bypass-failure handling: fall to mode below + record defense as a finding.
 - [ ] Staged pipeline: static → system → runtime → dynamic, gated by mode.

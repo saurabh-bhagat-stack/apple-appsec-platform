@@ -76,3 +76,70 @@ def test_preflight_endpoint_uses_gathered_primitives(monkeypatch):
     assert r.status_code == 200
     d = r.json()['data']
     assert d['level'] == 'PARTIAL' and any(x['key'] == 'frida_host' for x in d['checks'])
+
+
+# ---------- mode-aware level ----------
+
+def test_on_device_mode_is_full_without_a_traffic_engine():
+    # On-Device never needs live traffic capture, so missing mitm/burp must not drop it below FULL.
+    r = pf.build_checks(dict(FULL, mitm_installed=False, burp_reachable=False), 'on_device')
+    assert r['level'] == 'FULL'
+
+
+def test_full_live_still_requires_a_traffic_engine():
+    r = pf.build_checks(dict(FULL, mitm_installed=False, burp_reachable=False), 'full_live')
+    assert r['level'] == 'PARTIAL'
+
+
+def test_default_mode_keeps_traffic_required():
+    # empty mode keeps the strict behaviour (nothing silently relaxed)
+    assert pf.build_checks(dict(FULL, mitm_installed=False, burp_reachable=False))['level'] == 'PARTIAL'
+
+
+# ---------- auto-heal planning (pure) ----------
+
+def test_plan_heal_starts_frida_when_device_up_but_server_down():
+    acts = pf.plan_heal(dict(FULL, frida_device=None))
+    assert [a.key for a in acts] == ['start_frida_server']
+
+
+def test_plan_heal_empty_when_frida_already_running():
+    assert pf.plan_heal(FULL) == []
+
+
+def test_plan_heal_empty_without_a_reachable_device():
+    assert pf.plan_heal(dict(FULL, device_registered=False, ssh_ok=False, frida_device=None)) == []
+    assert pf.plan_heal(dict(FULL, ssh_ok=False, frida_device=None)) == []
+
+
+# ---------- heal endpoint ----------
+
+def test_heal_endpoint_no_device_reports_nothing_and_re_levels(monkeypatch):
+    aid = c.post('/api/assessments', json={'name': 'Heal', 'environment': 'uat'}).json()['data']['id']
+    monkeypatch.setattr(mainmod, 'gather_preflight',
+                        lambda _a: dict(FULL, device_registered=False, ssh_ok=False, frida_device=None))
+    r = c.post(f'/api/assessments/{aid}/preflight/heal')
+    assert r.status_code == 200
+    d = r.json()['data']
+    assert d['actions'] == [] and d['before_level'] == 'PARTIAL' and d['after_level'] == 'PARTIAL'
+    assert 'identity' in d['checks']
+
+
+def test_heal_endpoint_runs_planned_action(monkeypatch):
+    aid = c.post('/api/assessments', json={'name': 'Heal2', 'environment': 'uat', 'mode': 'on_device'}).json()['data']['id']
+    # register a device so the heal has credentials to use
+    c.post(f'/api/assessments/{aid}/device', json={'host': '10.0.0.9', 'ssh_user': 'mobile', 'password': 'pw', 'bundle_id': 'com.x'})
+    calls = {'n': 0}
+    def fake_gather(_a):
+        # first gather: frida down; after the (stubbed) heal runs, report it up
+        p = dict(FULL, frida_device=(None if calls['n'] == 0 else '16.1.0'), jb_prefix='/var/jb')
+        calls['n'] += 1
+        return p
+    monkeypatch.setattr(mainmod, 'gather_preflight', fake_gather)
+    monkeypatch.setitem(mainmod._HEAL_EXEC, 'start_frida_server', lambda *a: (True, 'frida-server is running'))
+    r = c.post(f'/api/assessments/{aid}/preflight/heal')
+    assert r.status_code == 200
+    d = r.json()['data']
+    assert [a['key'] for a in d['actions']] == ['start_frida_server']
+    assert d['actions'][0]['ok'] is True
+    assert d['before_level'] == 'PARTIAL' and d['after_level'] == 'FULL'
