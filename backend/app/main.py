@@ -49,6 +49,7 @@ with conn() as c:
     _ensure_col(c,'assessments','scope_hosts',"TEXT DEFAULT ''")      # pre-authorized in-scope host allowlist (JSON)
     _ensure_col(c,'assessments','platform',"TEXT DEFAULT 'ios'")       # ios | macos (macos track reserved)
     _ensure_col(c,'assessments','mode',"TEXT DEFAULT ''")             # static | on_device | full_live (assessment depth)
+    _ensure_col(c,'assessments','effective_mode',"TEXT DEFAULT ''")   # current mode after any bypass fall-through (<= mode)
     for _col in ('facts','evidence_ids','target_id','severity','title'):
         _ensure_col(c,'hypotheses',_col,'TEXT')
 
@@ -133,7 +134,7 @@ def create_assessment(x:AssessmentCreate):
     hosts=[h.strip() for h in x.scope_hosts if h.strip()] if x.preauthorize else []
     status='ready' if x.preauthorize else 'draft'; sv=1 if x.preauthorize else 0   # pre-authorizing is the human scope decision, made up front
     plat=(x.platform or 'ios').strip(); amode=(x.mode or '').strip()
-    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,provider,transport,created_at,updated_at,scope_version,capability_profile,scope_hosts,platform,mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(aid,x.name,x.environment,status,model,prov,transport,t,t,sv,prof,json.dumps(hosts),plat,amode))
+    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,provider,transport,created_at,updated_at,scope_version,capability_profile,scope_hosts,platform,mode,effective_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(aid,x.name,x.environment,status,model,prov,transport,t,t,sv,prof,json.dumps(hosts),plat,amode,amode))
     (ASSESS/aid/'inputs').mkdir(parents=True); (ASSESS/aid/'evidence'/'raw').mkdir(parents=True); (ASSESS/aid/'evidence'/'redacted').mkdir(parents=True); (ASSESS/aid/'workspace').mkdir(parents=True)
     emit(aid,'assessment.created',f'Assessment created ({plat}'+(f' · {amode}' if amode else '')+')',{'platform':plat,'mode':amode})
     if x.preauthorize:emit(aid,'scope.confirmed',f'Pre-authorized at creation (profile {prof}'+(f'; in-scope hosts: {", ".join(hosts)}' if hosts else '; static/artifact assessment only')+')',{'profile':prof,'hosts':hosts})
@@ -711,6 +712,48 @@ def set_device_bundle(aid:str,x:BundlePick):
         c.execute('UPDATE devices SET bundle_id=? WHERE assessment_id=?',(b,aid))
     emit(aid,'device.target',f'Target app set to {b}' if b else 'Target app cleared',{'bundle_id':b})
     return {'data':{'bundle_id':b}}
+
+# ---------- bypass-failure handling: a working defense is a finding + a reason to fall to the mode below ----------
+from backend.app import bypass as _bypass
+
+def apply_bypass_failure(aid,kind,c):
+    """Record the defense finding + coverage gap and drop the assessment's effective mode (DB writes only;
+    the caller emits afterwards, outside the write transaction). Idempotent per bypass kind. Returns a
+    summary dict, or None when the kind/assessment is unknown."""
+    sp=_bypass.spec(kind)
+    row=c.execute('SELECT mode,effective_mode FROM assessments WHERE id=?',(aid,)).fetchone()
+    if not sp or not row:return None
+    cur=(row['effective_mode'] or row['mode'] or 'full_live');new=_bypass.drop_mode(cur,sp['drop_to'])
+    title,sev,klass,desc=sp['finding'];fid=f'FND-{klass}-{aid}'
+    created=not c.execute('SELECT 1 FROM findings WHERE id=?',(fid,)).fetchone()
+    if created:c.execute('INSERT OR REPLACE INTO findings VALUES(?,?,?,?,?,?,?,?)',(fid,aid,title,sev,'validated',desc,'[]',now()))
+    ctrl,lim=sp['coverage'];crow=c.execute('SELECT status,limitations FROM coverage WHERE assessment_id=? AND control=?',(aid,ctrl)).fetchone()
+    if crow:
+        prev=crow['limitations'] or '';newlim=prev if lim in prev else (prev+(' ' if prev else '')+lim)
+        status='limited' if (crow['status'] or 'untested')=='untested' else crow['status']
+        c.execute('UPDATE coverage SET status=?,limitations=? WHERE assessment_id=? AND control=?',(status,newlim,aid,ctrl))
+    else:
+        c.execute('INSERT INTO coverage VALUES(?,?,?,?,?,?)',(uid('COV'),aid,ctrl,'limited','[]',lim))
+    if new!=cur:c.execute('UPDATE assessments SET effective_mode=?,updated_at=? WHERE id=?',(new,now(),aid))
+    return {'kind':kind,'finding_id':fid,'finding_created':created,'control':ctrl,'from_mode':cur,'effective_mode':new,'dropped':new!=cur}
+
+def _maybe_bypass_fallthrough(aid,tool_name,args,result):
+    """Called after every tool run in the loop: if a baseline bypass recipe failed, fall through."""
+    kind=_bypass.classify(tool_name,args,result)
+    if not kind:return
+    with conn() as c:summ=apply_bypass_failure(aid,kind,c)
+    if summ:emit(aid,'bypass.fallthrough',f"{kind}: "+(f"dropped to {summ['effective_mode']}" if summ['dropped'] else 'recorded (no mode change)'),summ)
+
+class BypassReport(BaseModel): bypass:Literal['ssl_pinning','jailbreak_detection','frida_attach']
+@app.post('/api/assessments/{aid}/bypass-failure')
+def report_bypass_failure(aid:str,x:BypassReport):
+    """Manually record a bypass failure (defense present) and fall to the mode below. The run loop does
+    this automatically for the ssl_unpin/jb_bypass recipes; this endpoint also covers frida_attach."""
+    with conn() as c:
+        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
+        summ=apply_bypass_failure(aid,x.bypass,c)
+    if summ:emit(aid,'bypass.fallthrough',f"{x.bypass}: "+(f"dropped to {summ['effective_mode']}" if summ['dropped'] else 'recorded'),summ)
+    return {'data':summ}
 
 # ---------- Stage 1: MCP server registry (configure external MCP connectors from the UI) ----------
 class McpServerReg(BaseModel):
@@ -1569,6 +1612,8 @@ async def agent_loop_core(aid,rid,runtime):
                     emit(aid,'evidence.created',f'{d.tool_name} completed',{'evidence_id':eid,'fingerprint':res['fingerprint']})
                     evidence_list.append(eid);state.completed_tool_fingerprints.append(res['fingerprint'])
                     _record_observation(state,d.tool_name,d,res.get('result'))   # feed the tool's actual output back to the next turn
+                    try:_maybe_bypass_fallthrough(aid,d.tool_name,args,res.get('result'))   # working defense -> finding + fall to mode below
+                    except Exception:pass
                     u=getattr(runtime,'usage',None)
                     if u:
                         u.tool_attempts=getattr(u,'tool_attempts',0)+1
