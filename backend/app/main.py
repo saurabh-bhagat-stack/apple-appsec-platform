@@ -686,6 +686,32 @@ def get_device(aid:str):
     if not d:return {'data':{'registered':False}}
     return {'data':{'registered':True,'host':d['host'],'ssh_user':d['ssh_user'],'bundle_id':d['bundle_id'],'created_at':d['created_at']}}
 
+@app.get('/api/assessments/{aid}/device/apps')
+def device_apps(aid:str):
+    """Installed apps on the connected device (frida-ps -Uia equivalent, via the Frida bindings) for the
+    target picker. Uses the registered device session when present, else a plain USB device. Returns a
+    friendly empty list + error (never a 500) when the device/frida is not reachable, so the UI can guide."""
+    with conn() as c:
+        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
+    sess=_device_session(aid) or DeviceSession(transport='usb')
+    res=frida_enumerate_apps(RealFridaEngine(sess))
+    if res.status!='ok':
+        return {'data':{'apps':[],'count':0,'error':'; '.join(res.limitations) or 'could not list installed apps'}}
+    apps=sorted(res.facts.get('apps',[]),key=lambda a:(a.get('name') or a.get('identifier') or '').lower())
+    return {'data':{'apps':apps,'count':len(apps),'error':''}}
+
+class BundlePick(BaseModel): bundle_id:str
+@app.put('/api/assessments/{aid}/device/bundle')
+def set_device_bundle(aid:str,x:BundlePick):
+    """Set just the target bundle id on the already-registered device (used by the app picker) without
+    re-sending SSH creds. 404 when no device is registered yet — the picker then only fills the field."""
+    b=(x.bundle_id or '').strip() or None
+    with conn() as c:
+        if not c.execute('SELECT 1 FROM devices WHERE assessment_id=?',(aid,)).fetchone():raise HTTPException(404,'no device registered')
+        c.execute('UPDATE devices SET bundle_id=? WHERE assessment_id=?',(b,aid))
+    emit(aid,'device.target',f'Target app set to {b}' if b else 'Target app cleared',{'bundle_id':b})
+    return {'data':{'bundle_id':b}}
+
 # ---------- Stage 1: MCP server registry (configure external MCP connectors from the UI) ----------
 class McpServerReg(BaseModel):
     name:str; url:str; transport:str='http'; token:str|None=None; enabled:bool=True; token_env:str=''

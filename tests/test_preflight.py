@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 from backend.app.main import app, conn, VAULT
 from backend.app import preflight as pf
 from backend.app import main as mainmod
+from backend.app.engine import ToolResult
 
 c = TestClient(app)
 
@@ -143,3 +144,44 @@ def test_heal_endpoint_runs_planned_action(monkeypatch):
     assert [a['key'] for a in d['actions']] == ['start_frida_server']
     assert d['actions'][0]['ok'] is True
     assert d['before_level'] == 'PARTIAL' and d['after_level'] == 'FULL'
+
+
+# ---------- installed-app picker ----------
+
+def test_device_apps_lists_and_sorts_by_name(monkeypatch):
+    aid = c.post('/api/assessments', json={'name': 'Apps', 'environment': 'uat'}).json()['data']['id']
+    monkeypatch.setattr(mainmod, 'frida_enumerate_apps', lambda engine: ToolResult(
+        facts={'app_count': 2, 'apps': [{'identifier': 'com.z', 'name': 'Zeta', 'pid': 0},
+                                        {'identifier': 'com.a', 'name': 'Alpha', 'pid': 123}]}))
+    r = c.get(f'/api/assessments/{aid}/device/apps')
+    assert r.status_code == 200
+    d = r.json()['data']
+    assert d['count'] == 2 and d['error'] == ''
+    assert [a['name'] for a in d['apps']] == ['Alpha', 'Zeta']   # sorted by name, case-insensitive
+
+
+def test_device_apps_blocked_returns_friendly_error_not_500(monkeypatch):
+    aid = c.post('/api/assessments', json={'name': 'Apps2', 'environment': 'uat'}).json()['data']['id']
+    monkeypatch.setattr(mainmod, 'frida_enumerate_apps', lambda engine: ToolResult(
+        status='blocked', limitations=['no frida device (usb): timed out']))
+    r = c.get(f'/api/assessments/{aid}/device/apps')
+    assert r.status_code == 200
+    d = r.json()['data']
+    assert d['apps'] == [] and d['count'] == 0 and 'frida' in d['error'].lower()
+
+
+def test_device_apps_404_for_unknown_assessment():
+    assert c.get('/api/assessments/ASM-nope/device/apps').status_code == 404
+
+
+def test_set_device_bundle_updates_registered_device():
+    aid = c.post('/api/assessments', json={'name': 'Bnd', 'environment': 'uat'}).json()['data']['id']
+    c.post(f'/api/assessments/{aid}/device', json={'host': '10.0.0.2', 'ssh_user': 'mobile', 'password': 'pw', 'bundle_id': 'com.old'})
+    r = c.put(f'/api/assessments/{aid}/device/bundle', json={'bundle_id': 'com.new'})
+    assert r.status_code == 200 and r.json()['data']['bundle_id'] == 'com.new'
+    assert c.get(f'/api/assessments/{aid}/device').json()['data']['bundle_id'] == 'com.new'
+
+
+def test_set_device_bundle_404_without_registered_device():
+    aid = c.post('/api/assessments', json={'name': 'Bnd2', 'environment': 'uat'}).json()['data']['id']
+    assert c.put(f'/api/assessments/{aid}/device/bundle', json={'bundle_id': 'com.x'}).status_code == 404
