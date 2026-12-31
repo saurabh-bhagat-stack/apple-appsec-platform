@@ -170,7 +170,10 @@ def test_budget_enforced_stops_loop():
     assert rt.usage.tool_attempts == 1, 'loop halts once the tool-attempt budget is spent'
 
 
-def test_checkpoint_device_capture_resume_validates():
+def test_human_pause_ack_resumes_and_validates():
+    # A genuine human pause (the model's human_checkpoint for an action no tool can do) is NOT satisfied by
+    # uploading evidence (that path is gone). The human acknowledges it, the run resumes, and the agent's
+    # own capture on resume validates the lead.
     import json
     _register_dummy()
     aid, tid, rid = _new_assessment_with_active_target()
@@ -179,31 +182,33 @@ def test_checkpoint_device_capture_resume_validates():
         cx.execute("INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) "
                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (cid, aid, 'INSECURE_LOCAL_STORAGE', 'auth token stored in plist', 'discovered', '', now(), now(),
-                    json.dumps({'required_evidence': ['pull the app container off a device'], 'source': 'static_analysis'}),
+                    json.dumps({'required_evidence': ['tap through the controlled login first'], 'source': 'static_analysis'}),
                     '[]', None, 'low', 'auth token stored in plist'))
-    # the model needs a device, so it raises a checkpoint on the candidate
+    # the model asks for a genuine human action -> checkpoint raised, run paused
     asyncio.run(agent_loop_core(aid, rid, StubRuntime([
-        _rt('finish_phase'), _rt('human_checkpoint', objective='capture the app data container from a jailbroken device')])))
+        _rt('finish_phase'), _rt('human_checkpoint', objective='sign in with the controlled UAT account on the device')])))
     cps = c.get(f'/api/assessments/{aid}/checkpoints').json()['data']
     assert len(cps) == 1 and cps[0]['status'] == 'waiting' and cps[0]['hypothesis_id'] == cid
+    assert c.get(f'/api/assessments/{aid}/runs').json()['data'][0]['status'] == 'paused'
 
-    # a human captures the evidence on the authorized device and uploads it
-    up = c.post(f'/api/assessments/{aid}/checkpoints/{cps[0]["id"]}/evidence',
-                files={'file': ('container.tar', b'RAWDEVICEBYTES', 'application/octet-stream')})
-    assert up.status_code == 200 and up.json()['data']['satisfied'] and up.json()['data']['hypothesis_id'] == cid
+    # the human performs the action and acknowledges it — NO file upload, and no evidence endpoint exists
+    assert c.post(f'/api/assessments/{aid}/checkpoints/{cps[0]["id"]}/evidence',
+                  files={'file': ('x', b'y', 'application/octet-stream')}).status_code in (404, 405)
+    ack = c.post(f'/api/assessments/{aid}/checkpoints/{cps[0]["id"]}/ack')
+    assert ack.status_code == 200 and ack.json()['data']['satisfied']
     cps2 = {x['id']: x for x in c.get(f'/api/assessments/{aid}/checkpoints').json()['data']}
     assert cps2[cps[0]['id']]['status'] == 'satisfied'
 
-    # resume: the candidate now carries the device capture, so the model can close the gates
+    # resume: the agent now captures what the login unlocked and closes the gates itself
     with conn() as cx:
         cx.execute("UPDATE runs SET status='running' WHERE id=?", (rid,))
     asyncio.run(agent_loop_core(aid, rid, StubRuntime([
-        _rt('finish_phase'),
+        _rt('run_tool', tool_name='dummy_probe', typed_arguments={}),   # agent captures post-login state itself
         _rt('update_hypothesis', typed_arguments={'hypothesis_id': cid, 'facts': {
-            'reproduction': 'pull container, read plist', 'confirmed_impact': 'session token recovered at rest',
+            'reproduction': 'post-login, read plist from container', 'confirmed_impact': 'session token recovered at rest',
             'realistic_attacker_path': 'device theft', 'client_reproducible': 'yes', 'impact': {'account_takeover': True}}})])))
     hyp = {h['id']: h for h in c.get(f'/api/assessments/{aid}/hypotheses').json()['data']}
-    assert hyp[cid]['status'] == 'validated', 'candidate validated after the captured evidence + gate facts'
+    assert hyp[cid]['status'] == 'validated', 'candidate validated by the agent after resume'
     assert any(f['status'] == 'validated' for f in c.get(f'/api/assessments/{aid}/findings').json()['data'])
 
 
@@ -280,23 +285,22 @@ def test_upload_rejects_oversized_artifact(monkeypatch):
     assert r.status_code == 413
 
 
-def test_unresolved_static_candidate_auto_raises_device_checkpoint():
+def test_unresolved_static_candidate_stays_unconfirmed_no_checkpoint():
+    # The evidence-upload backlog is gone: a lead the agent could not prove is NOT turned into a
+    # "capture this" checkpoint for a human. It stays an unconfirmed candidate and the run completes.
     _register_dummy()
     aid, rid = _static_only_assessment()
     c.put(f'/api/assessments/{aid}/scope', json={'targets': []})
     cid = _static_candidate(aid, klass='INSECURE_LOCAL_STORAGE')
-    # the model finishes WITHOUT producing device evidence -> candidate stays needs_work
     asyncio.run(agent_loop_core(aid, rid, StubRuntime([_rt('finish_phase')])))
-    # a device checkpoint was auto-raised for the unresolved lead, with capture instructions
-    cps = c.get(f'/api/assessments/{aid}/checkpoints').json()['data']
-    mine = [x for x in cps if x['hypothesis_id'] == cid]
-    assert len(mine) == 1
-    import json
-    instr = json.loads(mine[0]['instructions'])
-    assert instr['hypothesis_class'] == 'INSECURE_LOCAL_STORAGE' and instr['steps'] and instr['captures']
-    # the run paused for human capture rather than completing
-    run = c.get(f'/api/assessments/{aid}/runs').json()['data'][0]
-    assert run['status'] == 'paused'
+    # NO checkpoint raised for the unresolved lead
+    cps = [x for x in c.get(f'/api/assessments/{aid}/checkpoints').json()['data'] if x['hypothesis_id'] == cid]
+    assert cps == []
+    # the lead stays an unconfirmed candidate (needs investigation)
+    cand = c.get(f'/api/assessments/{aid}/candidates').json()['data']
+    assert any(x['id'] == cid for x in cand['unconfirmed'])
+    # and the run COMPLETED rather than pausing for a human
+    assert c.get(f'/api/assessments/{aid}/runs').json()['data'][0]['status'] == 'complete'
 
 
 def test_no_checkpoint_for_validated_candidate():
@@ -316,14 +320,15 @@ def test_no_checkpoint_for_validated_candidate():
     assert any(f for f in c.get(f'/api/assessments/{aid}/findings').json()['data'])
 
 
-def test_halt_path_still_raises_device_checkpoints():
-    # regression: a loop that HALTS (model returns a non-decision) must still sweep open leads into
-    # checkpoints, not finalize as 'complete' with no next action (the bug seen in a live qwen run)
+def test_halt_path_completes_no_checkpoint_backlog():
+    # A loop that HALTS (model returns a non-decision) finalizes WITHOUT sweeping open leads into a
+    # human-capture backlog. Unresolved leads stay unconfirmed and the run completes.
     _register_dummy()
     aid, rid = _static_only_assessment()
     c.put(f'/api/assessments/{aid}/scope', json={'targets': []})
     cid = _static_candidate(aid, klass='OVERBROAD_ENTITLEMENT')
     asyncio.run(agent_loop_core(aid, rid, StubRuntime([])))   # empty script -> no_progress -> halt
     cps = [x for x in c.get(f'/api/assessments/{aid}/checkpoints').json()['data'] if x['hypothesis_id'] == cid]
-    assert len(cps) == 1 and cps[0]['status'] == 'waiting'
-    assert c.get(f'/api/assessments/{aid}/runs').json()['data'][0]['status'] == 'paused'
+    assert cps == []
+    assert any(x['id'] == cid for x in c.get(f'/api/assessments/{aid}/candidates').json()['data']['unconfirmed'])
+    assert c.get(f'/api/assessments/{aid}/runs').json()['data'][0]['status'] == 'complete'
