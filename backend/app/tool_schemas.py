@@ -83,12 +83,97 @@ DEVICE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+# Artifact (static battery) tools the autonomous loop may run over the assessment's already-extracted
+# build. The model supplies NO filesystem path — the SERVER injects the extracted workspace root, a
+# fresh output path, and (for the file-specific analyzers) the located Info.plist / privacy manifest /
+# app bundle / JS-bundle directory, exactly as the deep-static pass locates them. So the model is told
+# (via model_arg_spec) that these tools take no arguments, and resolve_args fills the server-owned
+# paths — the model can neither point an analyzer outside the confirmed build nor crash it by guessing
+# a `path=`/`root=` kwarg the tool does not accept. 'inject' maps tool kwarg -> resolution-context key;
+# 'needs' names context keys that must be present (located in the build) or the tool is not runnable.
+ARTIFACT_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    # whole-extracted-tree analyzers: (root, out)
+    'plist_parse':              {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'strings_extract':          {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'macho_analyze':            {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'entitlements_scan':        {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'embedded_secret_scan':     {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'storage_candidate_scan':   {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'sqlite_inventory':         {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'provisioning_profile':     {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'snapshot_tree':            {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'mac_installer_script_scan':{'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'mac_launch_plist_graph':   {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'mac_persistence_graph':    {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    'mac_permission_inventory': {'model': {}, 'inject': {'root': 'root', 'out': 'out'}},
+    # located-file analyzers (server locates the file in the build; tool is skipped if absent)
+    'usage_descriptions':       {'model': {}, 'inject': {'info_plist': 'info'},     'needs': ['info']},
+    'privacy_manifest':         {'model': {}, 'inject': {'path': 'xcprivacy'},       'needs': ['xcprivacy']},
+    'mac_update_detect':        {'model': {}, 'inject': {'app': 'app', 'out': 'out'},'needs': ['app']},
+    'hermes_detect':            {'model': {}, 'inject': {'bundle': 'jsbundle_dir'},  'needs': ['jsbundle_dir']},
+}
+
+# Research + MCP bridge: the model supplies all args itself (web_search's are optional; mcp_call's
+# (server,tool,arguments) are advertised separately via the MCP catalog), so they need no injector.
+_SELF_DRIVEN = {'web_search', 'mcp_call'}
+
+
 def is_network_tool(name: str) -> bool:
     return name in NETWORK_TOOL_SCHEMAS
 
 
 def is_device_tool(name: str) -> bool:
     return name in DEVICE_TOOL_SCHEMAS
+
+
+def is_artifact_tool(name: str) -> bool:
+    return name in ARTIFACT_TOOL_SCHEMAS
+
+
+def is_model_drivable(name: str) -> bool:
+    """True if the server knows how to build this tool's arguments from the model's typed_arguments
+    plus server-owned context — i.e. the autonomous loop can actually call it. A tool is drivable when
+    it has a known schema (network/device/artifact), is self-driven (web_search/mcp_call), or has no
+    required parameters (callable with empty args). Operator/pipeline tools whose inputs are an upload
+    or a prior tool's output (import_*, snapshot_compare/diff, mac_pkg_expand, mac_dmg_inventory,
+    keychain_inspect_snapshot, graphql_operation_catalog, hermes_find_toolchain, safe_extract,
+    ios_ssh_profile) have unsatisfiable required args and are kept out of the model's allowed_tools."""
+    if (name in _SELF_DRIVEN or is_network_tool(name) or is_device_tool(name) or is_artifact_tool(name)):
+        return True
+    from backend.app.tool_registry import required_param_names
+    return not required_param_names(name)
+
+
+def artifact_tool_requirements(name: str) -> list[str]:
+    """Resolution-context keys this artifact tool needs present in the build (empty for tree analyzers)."""
+    return list(ARTIFACT_TOOL_SCHEMAS.get(name, {}).get('needs') or [])
+
+
+def build_artifact_args(name: str, model_args: dict, ctx: dict) -> dict:
+    """Build an artifact tool's kwargs: validate any model args, then inject the server-owned paths
+    (workspace root / output file / located bundle file) from the resolution context `ctx`.
+
+    Raises ToolArgError (not TypeError) when a required path is missing — e.g. the build was not
+    extracted, or the tool needs a file this build does not contain — so the loop records a clear,
+    de-duplicable failure instead of crashing the tool with a bad keyword.
+    """
+    schema = ARTIFACT_TOOL_SCHEMAS[name]
+    out: dict[str, Any] = {}
+    for arg, spec in schema['model'].items():
+        if arg in model_args and model_args[arg] is not None:
+            out[arg] = _coerce(name, arg, spec, model_args[arg])
+        elif spec.get('required'):
+            raise ToolArgError(f"{name} requires '{arg}'")
+        elif 'default' in spec:
+            out[arg] = spec['default']
+    for kwarg, ctx_key in schema['inject'].items():
+        val = ctx.get(ctx_key)
+        if val is None:
+            raise ToolArgError(
+                f"{name}: the extracted build has no {ctx_key} to analyze "
+                f"(nothing to run this tool against)")
+        out[kwarg] = val
+    return out
 
 
 def _coerce(name: str, arg: str, spec: dict, value: Any) -> Any:
@@ -145,7 +230,7 @@ def build_network_args(name: str, model_args: dict, target: dict, transport: dic
 def model_arg_spec(name: str) -> dict:
     """Serializable description of the args the MODEL must supply for a tool, so the loop
     can advertise it to the model in `allowed_tools` (server-injected params are omitted)."""
-    schema = NETWORK_TOOL_SCHEMAS.get(name) or DEVICE_TOOL_SCHEMAS.get(name)
+    schema = NETWORK_TOOL_SCHEMAS.get(name) or DEVICE_TOOL_SCHEMAS.get(name) or ARTIFACT_TOOL_SCHEMAS.get(name)
     if not schema:
         return {}
     out = {}

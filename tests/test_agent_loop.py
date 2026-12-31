@@ -17,6 +17,13 @@ def _register_dummy():
                             scope_required=False, side_effect_class='read_only'), dummy)
 
 
+def _register_boom():
+    def boom(**kw):
+        raise RuntimeError('boom: analyzer could not run')
+    register(ToolDefinition('boom_probe', '1.0', 'always fails', network=False,
+                            scope_required=False, side_effect_class='read_only'), boom)
+
+
 class StubRuntime:
     """Stands in for AgentRuntime: returns scripted decisions, no Ollama."""
     def __init__(self, script):
@@ -261,6 +268,59 @@ def test_static_candidate_validates_with_artifact_scope_no_target():
     hyp = {h['id']: h for h in c.get(f'/api/assessments/{aid}/hypotheses').json()['data']}
     assert hyp[cid]['status'] == 'validated', 'static candidate validates without any URL target when the artifact is in scope'
     assert any(f['status'] == 'validated' for f in c.get(f'/api/assessments/{aid}/findings').json()['data'])
+
+
+def test_agent_can_run_static_battery_tool_with_server_injected_paths():
+    # Fix #1: the loop can actually CALL a (root,out) static analyzer. The server injects the
+    # extracted-build root/out (and drops the model's bogus path= guess) instead of the tool
+    # crashing with "unexpected keyword argument 'path'".
+    import plistlib
+    from backend.app.db import ASSESS
+    _register_dummy()
+    aid, rid = _static_only_assessment()
+    c.put(f'/api/assessments/{aid}/scope', json={'targets': []})
+    art_id = uid('ART')
+    with conn() as cx:
+        cx.execute("INSERT INTO artifacts(id,assessment_id,type,path,sha256,size,platform,created_at) "
+                   "VALUES(?,?,?,?,?,?,?,?)",
+                   (art_id, aid, 'ipa', '/nonexistent/demo.ipa', 'x' * 64, 0, 'ios', now()))
+    ws = ASSESS / aid / 'workspace' / art_id / 'Payload' / 'Demo.app'
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': 'com.demo'}))
+    cid = _static_candidate(aid, klass='ATS_ARBITRARY_LOADS')
+    asyncio.run(agent_loop_core(aid, rid, StubRuntime([
+        # the model guesses a path= kwarg; the server owns the paths, so the tool still runs
+        _rt('run_tool', tool_name='plist_parse', typed_arguments={'path': '/etc/hosts'}),
+        _rt('finish_phase')])))
+    ev = c.get(f'/api/assessments/{aid}/evidence').json()['data']
+    assert any(e['kind'] == 'tool-plist_parse' for e in ev), 'static analyzer ran and produced evidence'
+
+
+def test_failed_tool_attempt_is_charged_fed_back_and_halts_spinning_loop():
+    # Fix #2: a failing tool call is charged to the budget AND recorded as an observation the next
+    # turn can see, so the loop stops spinning. The previously-dead no_progress_turns guard now
+    # terminates the run instead of burning every scripted turn.
+    import json
+    from backend.app.db import ASSESS  # noqa: F401 (keep import parity)
+    _register_boom()
+    aid, rid = _static_only_assessment()
+    c.put(f'/api/assessments/{aid}/scope', json={'targets': []})
+    _static_candidate(aid, klass='INSECURE_LOCAL_STORAGE')
+    rt = StubRuntime([_rt('run_tool', tool_name='boom_probe', typed_arguments={'path': '/x'})] * 20)
+    asyncio.run(agent_loop_core(aid, rid, rt))
+    # the loop halted on the no-progress budget BEFORE exhausting the 20-step script
+    assert rt.usage.no_progress_turns >= rt.budget.max_no_progress_turns
+    assert len(rt.script) > 0, 'loop halted early instead of spinning through every turn'
+    # failures were charged (not silently ignored as before)
+    assert rt.usage.tool_failures >= 1 and rt.usage.tool_attempts >= 1
+    # and the failure was fed back as an observation the model would see next turn
+    with conn() as cx:
+        sj = cx.execute('SELECT state_json FROM graph_states WHERE run_id=?', (rid,)).fetchone()['state_json']
+    obs = json.loads(sj).get('recent_observations') or []
+    assert any(o.get('status') == 'error' for o in obs), 'failed tool recorded as an error observation'
+    # no evidence from the failing tool
+    ev = c.get(f'/api/assessments/{aid}/evidence').json()['data']
+    assert not any(e['kind'] == 'tool-boom_probe' for e in ev)
 
 
 def test_checkpoints_and_budget_endpoints_serve_ui():

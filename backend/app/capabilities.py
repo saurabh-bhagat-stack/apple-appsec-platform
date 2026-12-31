@@ -1,5 +1,6 @@
 from __future__ import annotations
 from backend.app.tool_registry import catalog
+from backend.app import tool_schemas
 
 # capability_profile -> side-effect classes the autonomous loop may execute without a human checkpoint.
 _RUNTIME = {'read_only', 'idempotent_mutation', 'non_idempotent_mutation'}
@@ -36,6 +37,9 @@ def tools_for(kind: str, profile: str | None) -> list[dict]:
     prof = profile or 'default'
     out = []
     for d in catalog():
+        if not tool_schemas.is_model_drivable(d['name']):
+            continue                                      # operator/pipeline tool: the server cannot build its
+                                                          # args from a model decision, so never offer it to the loop
         priv = str(d.get('privilege') or '')
         gated = next((profs for key, profs in PRIVILEGE_PROFILES.items() if priv.startswith(key)), None)
         if gated is not None and prof not in gated:

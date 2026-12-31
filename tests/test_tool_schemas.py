@@ -1,5 +1,11 @@
+import os, tempfile
+os.environ.setdefault('APPLE_APPSEC_DATA', tempfile.mkdtemp())
 import pytest
-from backend.app.tool_schemas import build_network_args, is_network_tool, ToolArgError, model_arg_spec
+from pathlib import Path
+import backend.app.main  # noqa: F401  (populate the tool registry so signature-based drivability works)
+from backend.app.tool_schemas import (build_network_args, is_network_tool, ToolArgError, model_arg_spec,
+                                       is_artifact_tool, is_model_drivable, build_artifact_args,
+                                       artifact_tool_requirements)
 
 TARGET = {'id': 'T', 'url': 'https://uat.example.test/api', 'host': 'uat.example.test', 'kind': 'http'}
 DIRECT = {'mode': 'direct'}
@@ -61,3 +67,48 @@ def test_model_arg_spec_advertises_only_model_args():
     assert 'url' not in spec and 'proxy' not in spec          # server-injected, not advertised
     assert model_arg_spec('cors_check') == {}                 # no model args
     assert model_arg_spec('not_a_tool') == {}
+
+
+# --- static battery (artifact) tool contract -------------------------------------------------
+
+_ART_CTX = {'root': Path('/ws'), 'out': Path('/ws/o.json'), 'info': Path('/ws/App/Info.plist'),
+            'xcprivacy': Path('/ws/App/PrivacyInfo.xcprivacy'), 'app': Path('/ws/App.app'),
+            'jsbundle_dir': Path('/ws/App')}
+
+
+def test_tree_analyzer_injects_root_and_out_and_drops_model_path():
+    # the model's guessed path= must be ignored; server owns root/out
+    args = build_artifact_args('plist_parse', {'path': '/etc/passwd', 'root': '/evil'}, _ART_CTX)
+    assert args == {'root': Path('/ws'), 'out': Path('/ws/o.json')}
+    assert is_artifact_tool('macho_analyze') and is_artifact_tool('embedded_secret_scan')
+    assert model_arg_spec('plist_parse') == {}                # advertised as taking no args
+
+
+def test_located_file_analyzers_inject_the_right_file():
+    assert build_artifact_args('usage_descriptions', {}, _ART_CTX) == {'info_plist': Path('/ws/App/Info.plist')}
+    assert build_artifact_args('privacy_manifest', {}, _ART_CTX) == {'path': Path('/ws/App/PrivacyInfo.xcprivacy')}
+    assert build_artifact_args('mac_update_detect', {}, _ART_CTX) == {'app': Path('/ws/App.app'), 'out': Path('/ws/o.json')}
+
+
+def test_artifact_tool_refused_when_build_lacks_the_input():
+    bare = {'root': Path('/ws'), 'out': Path('/ws/o.json')}   # no info/xcprivacy/app located
+    assert artifact_tool_requirements('privacy_manifest') == ['xcprivacy']
+    for name in ('usage_descriptions', 'privacy_manifest', 'mac_update_detect', 'hermes_detect'):
+        with pytest.raises(ToolArgError):
+            build_artifact_args(name, {}, bare)
+    # a tree analyzer still runs with only root/out present
+    assert build_artifact_args('strings_extract', {}, bare) == bare
+
+
+def test_artifact_tool_refused_when_nothing_extracted():
+    with pytest.raises(ToolArgError):
+        build_artifact_args('plist_parse', {}, {})            # no root at all
+
+
+def test_model_drivable_includes_artifact_network_device_research_mcp_only():
+    for n in ('plist_parse', 'entitlements_scan', 'cors_check', 'frida_enumerate_apps', 'web_search', 'mcp_call'):
+        assert is_model_drivable(n), n
+    # operator/pipeline tools the server cannot build args for are NOT drivable
+    for n in ('safe_extract', 'import_har', 'snapshot_compare', 'mac_pkg_expand', 'mac_dmg_inventory',
+              'keychain_inspect_snapshot', 'graphql_operation_catalog', 'hermes_find_toolchain', 'ios_ssh_profile'):
+        assert not is_model_drivable(n), n

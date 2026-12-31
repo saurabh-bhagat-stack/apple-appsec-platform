@@ -212,13 +212,33 @@ def _emit_pipeline_plan(aid,mode,eff):
     label=' → '.join(s['stage']+('' if s['status']=='enabled' else f"({s['status']})") for s in stages)
     emit(aid,'pipeline.plan',f'Pipeline ({eff or "all"} mode): {label}',{'mode':mode,'effective_mode':eff,'stages':stages})
 
+def _artifact_ctx(aid):
+    """Resolution context for the static battery tools: the assessment's already-extracted build.
+    The SERVER supplies the workspace root (and the located Info.plist / privacy manifest / app bundle /
+    JS-bundle directory), exactly as the deep-static pass locates them — the model never supplies a path,
+    so an analyzer can only ever run against this assessment's confirmed build. Returns None if no build
+    has been extracted yet."""
+    if not aid:return None
+    with conn() as c:
+        arts=[dict(x) for x in c.execute('SELECT id FROM artifacts WHERE assessment_id=?',(aid,))]
+    root=next((ws for ar in arts if (ws:=ASSESS/aid/'workspace'/ar['id']).exists()),None)
+    if root is None:return None
+    jsbundle=next((p for p in root.rglob('main.jsbundle')),None)
+    return {'root':root,
+            'info':next((p for p in root.rglob('Info.plist')),None),
+            'xcprivacy':next((p for p in root.rglob('*.xcprivacy')),None),
+            'app':next((p for p in root.rglob('*.app') if p.is_dir()),None),
+            'jsbundle_dir':(jsbundle.parent if jsbundle else None)}
+
 def resolve_args(d,target,transport,aid=None):
     """Build the tool's kwargs from the model's typed_arguments.
     SECRET-* handles are swapped for their vault values first. For network tools the
     per-tool schema validates the model's args and then injects server-owned connection
     params (url/proxy/verify); for device tools the schema validates the model's args and
-    then injects the server-owned device session (engine/host/user/password/out), so the
-    model can never escape the confirmed target host/device or pass a kwarg the tool rejects."""
+    then injects the server-owned device session (engine/host/user/password/out); for the
+    static battery (artifact) tools the server injects the extracted-build paths (root/out and
+    the located bundle files) — so the model can never escape the confirmed target host/device/
+    build or pass a kwarg the tool rejects (the static analyzers take no model args at all)."""
     args=dict(d.typed_arguments or {})
     for k,v in list(args.items()):
         if isinstance(v,str) and v.startswith('SECRET-'):
@@ -229,6 +249,12 @@ def resolve_args(d,target,transport,aid=None):
         return tool_schemas.build_network_args(name,args,target,transport)
     if tool_schemas.is_device_tool(name):
         return _build_device_args(name,args,aid)
+    if tool_schemas.is_artifact_tool(name):
+        ctx=_artifact_ctx(aid) or {}
+        if 'out' in {v for v in tool_schemas.ARTIFACT_TOOL_SCHEMAS[name]['inject'].values()}:
+            op=ASSESS/(aid or '_')/'evidence'/'raw'/f'{uid("ART")}.json';op.parent.mkdir(parents=True,exist_ok=True)
+            ctx={**ctx,'out':op}
+        return tool_schemas.build_artifact_args(name,args,ctx)
     return args
 
 _MCP_CALL_ARGSPEC={'server':{'type':'str','required':True},'tool':{'type':'str','required':True},'arguments':{'type':'dict','required':False,'default':{}}}
@@ -438,6 +464,16 @@ async def agent_loop_core(aid,rid,runtime):
                         if tool_schemas.is_network_tool(d.tool_name):u.network_requests=getattr(u,'network_requests',0)+1
                 except (ExecutionError,TypeError,KeyError,Exception) as e:
                     emit(aid,'error',f'Tool {d.tool_name} failed',{'error':str(e)})
+                    # Charge the failed attempt and feed it back, so the loop LEARNS from the failure
+                    # instead of silently repeating the same broken call: the error becomes an
+                    # observation the next turn sees, and the attempt counts against the budget.
+                    u=getattr(runtime,'usage',None)
+                    if u:
+                        u.tool_attempts=getattr(u,'tool_attempts',0)+1
+                        u.tool_failures=getattr(u,'tool_failures',0)+1
+                    fail={'status':'error','facts':{},'limitations':[f'{type(e).__name__}: {str(e)[:280]}']}
+                    _record_observation(state,d.tool_name or '?',d,fail)
+                    state.completed_tool_fingerprints.append(f'failed:{d.tool_name}:{redact_text(str(e))[:120]}')
             state.phase='OBSERVE';_persist();return 'continue'
         if d.action in ('update_hypothesis','close_hypothesis'):
             res=_research.resolution_from_chain(state.chain)   # web-search resolution -> stamp citations so it leaves the "needs investigation" pile
@@ -450,7 +486,7 @@ async def agent_loop_core(aid,rid,runtime):
     async def _work(ctx_builder,work):
         """Run decision cycles for one work item (a target or a candidate). Returns 'return'/'halt'/'done'."""
         evidence_list=[];state.phase='HYPOTHESIZE';state.current_objective=work['label'];state.loop_iteration+=1;state.chain=[];_persist()
-        attempts=0
+        attempts=0;prev_ev=0
         while attempts<cap:
             attempts+=1
             if _run_status(rid) in ('paused','cancelled'):_persist();return 'return'
@@ -465,6 +501,14 @@ async def agent_loop_core(aid,rid,runtime):
             sig=await _apply(d,work,evidence_list)
             if sig=='return':return 'return'
             _validate_open(aid)                                      # VALIDATE each open hypothesis against its evidence
+            # No-progress accounting: a turn makes progress if it produced new evidence or advanced a
+            # hypothesis (update/close/finish/checkpoint). A failing or inert tool call grows neither,
+            # so the streak climbs until the max_no_progress_turns budget halts a spinning loop — the
+            # guard was previously dead (never incremented).
+            if _u is not None:
+                progressed=(len(evidence_list)>prev_ev) or (d.action in ('update_hypothesis','close_hypothesis','finish_phase','human_checkpoint'))
+                _u.no_progress_turns=0 if progressed else getattr(_u,'no_progress_turns',0)+1
+            prev_ev=len(evidence_list)
             state.phase='ORIENT';_persist()
             if sig=='finish':return 'done'
             if work.get('default_hid'):                              # candidate resolved -> move on

@@ -11,7 +11,7 @@ class Budget:
     max_no_progress_turns:int=8
 @dataclass
 class Usage:
-    tool_attempts:int=0;network_requests:int=0;model_turns:int=0;model_failures:int=0;no_progress_turns:int=0
+    tool_attempts:int=0;network_requests:int=0;model_turns:int=0;model_failures:int=0;no_progress_turns:int=0;tool_failures:int=0
 
 def check(b:Budget,u:Usage)->list[str]:
     x=[]
