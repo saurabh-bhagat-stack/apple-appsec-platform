@@ -1,4 +1,9 @@
 # Changelog
+## 0.60.0
+- **Consolidated the Readiness and Device tabs** (they overlapped — both carried a device-registration form and both showed preflight status). Now each has one clear job:
+  - **Device** is the single place to **set up + authorize** on-device capture: the capability-profile authorization card, the jailbroken-device registration form (host/SSH/password/bundle + Detect apps), and the device-relevant status rows — with a link to Readiness for the full checks.
+  - **Readiness** is the pure **status + auto-heal** dashboard: the FULL/PARTIAL/BLOCKED level, the complete environment check list (host + device, with fixes), and Auto-heal/Re-check. The duplicate registration form is gone; it links to the Device tab to register/authorize.
+- Verified live in the pane: Readiness shows status + heal + the Device link (no form); Device shows authorize + register + device status + the Readiness link. Cache-bust v35. Backend unaffected — 224 tests pass, hygiene PASS.
 ## 0.59.0
 - **Frontend: fixed the Activity panel history, the two UX nits, and refreshed the theme.**
   - **Activity panel now replays history on reload.** The backend `/events` SSE already streams the full backlog on connect, but `startEvents()` ran at `openAssessment` time while the Activity tab wasn't mounted, so `#events` was null and the replayed history was dropped — the tab, opened later, showed only future events. The Activity tab now **seeds from `/audit`** (formatted `timestamp · type · summary`, newest-scrolled) and the live SSE stream is **deduped by `seq`** against what's shown, so reload and tab-switches both show the complete run log.
