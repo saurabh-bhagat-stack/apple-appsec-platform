@@ -14,6 +14,7 @@ from backend.app.redaction import redact_text
 # modules and tests that do `from backend.app.main import conn, now, ASSESS, ...` keep working.
 from backend.app.db import (ROOT, DATA, DB, ASSESS, EVENTS, _Conn, conn, init_db, _ensure_col,
                             now, uid, rowdict, sha256, emit)
+from backend.app.schemas import *  # request bodies (leaf module; see schemas.py)
 
 def detect_type(name):
     n=name.lower()
@@ -21,22 +22,8 @@ def detect_type(name):
         if n.endswith(ext):return typ,plat
     return 'file','unknown'
 
-class AssessmentCreate(BaseModel):
-    name:str=Field(min_length=1,max_length=120); environment:Literal['production','uat','staging','integration','sandbox','unknown']='unknown'; model_name:str=''; provider:str=''; transport:dict[str,Any]={'mode':'direct'}; capability_profile:str='internal_disposable_uat'; scope_hosts:list[str]=[]; preauthorize:bool=False; platform:str='ios'; mode:str=''
-class ScopeDecision(BaseModel): target_id:str; decision:Literal['active','passive_only','excluded']
-class ScopeConfirm(BaseModel): targets:list[ScopeDecision]; capability_profile:str='internal_disposable_uat'
-class HttpProbe(BaseModel): target_id:str; method:str='GET'; path:str=''; headers:dict[str,str]={}; body:Any=None
 
 app=FastAPI(title='Apple AppSec Platform',version='0.1.0')
-
-@app.get('/api/system/health')
-def health():
-    tools={x:shutil.which(x) for x in ['git','python3','node','npm','codesign','otool','security','xcrun','pkgutil','hdiutil','xar','sqlite3','ssh','scp']}
-    ollama=False
-    try:
-        with urlopen(os.getenv('OLLAMA_URL','http://127.0.0.1:11434')+'/api/tags',timeout=2) as r: ollama=r.status==200
-    except: pass
-    return {'status':'ok','data_dir':str(DATA),'database':str(DB),'ollama':ollama,'tools':tools}
 
 from backend.app import providers as _providers
 DEFAULT_MODEL_FALLBACK='qwen3-14b:40k'
@@ -48,91 +35,10 @@ def cfg_set(key,value):
 def default_model(): return cfg_get('default_model',DEFAULT_MODEL_FALLBACK)
 def default_provider(): return cfg_get('default_provider','ollama')
 
-@app.get('/api/providers')
-def list_model_providers():
-    return {'data':_providers.list_providers()}
 
-@app.get('/api/models')
-def models(provider:str=''):
-    pname=provider or default_provider()
-    p=_providers.get(pname)
-    if not p:raise HTTPException(404,f'unknown provider {pname!r}')
-    return {'data':{'provider':pname,'label':p.label,'runnable':p.runnable,'available':p.available(),'models':p.list_models()}}
 
-@app.get('/api/config')
-def get_config():
-    return {'data':{'default_provider':default_provider(),'default_model':default_model()}}
 
-class DefaultModel(BaseModel):
-    provider:str; model:str
-@app.put('/api/config/default-model')
-def set_default_model(x:DefaultModel):
-    p=_providers.get(x.provider)
-    if not p:raise HTTPException(404,f'unknown provider {x.provider!r}')
-    if not x.model.strip():raise HTTPException(400,'model is required')
-    cfg_set('default_provider',x.provider); cfg_set('default_model',x.model.strip())
-    return {'data':{'default_provider':x.provider,'default_model':x.model.strip()}}
 
-@app.post('/api/assessments')
-def create_assessment(x:AssessmentCreate):
-    aid=uid('ASM'); t=now(); transport=json.dumps(x.transport)
-    model=x.model_name.strip() or default_model(); prov=x.provider.strip() or default_provider()
-    prof=(x.capability_profile or 'internal_disposable_uat').strip()
-    hosts=[h.strip() for h in x.scope_hosts if h.strip()] if x.preauthorize else []
-    status='ready' if x.preauthorize else 'draft'; sv=1 if x.preauthorize else 0   # pre-authorizing is the human scope decision, made up front
-    plat=(x.platform or 'ios').strip(); amode=(x.mode or '').strip()
-    with conn() as c:c.execute('INSERT INTO assessments(id,name,environment,status,model,provider,transport,created_at,updated_at,scope_version,capability_profile,scope_hosts,platform,mode,effective_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(aid,x.name,x.environment,status,model,prov,transport,t,t,sv,prof,json.dumps(hosts),plat,amode,amode))
-    (ASSESS/aid/'inputs').mkdir(parents=True); (ASSESS/aid/'evidence'/'raw').mkdir(parents=True); (ASSESS/aid/'evidence'/'redacted').mkdir(parents=True); (ASSESS/aid/'workspace').mkdir(parents=True)
-    emit(aid,'assessment.created',f'Assessment created ({plat}'+(f' · {amode}' if amode else '')+')',{'platform':plat,'mode':amode})
-    if x.preauthorize:emit(aid,'scope.confirmed',f'Pre-authorized at creation (profile {prof}'+(f'; in-scope hosts: {", ".join(hosts)}' if hosts else '; static/artifact assessment only')+')',{'profile':prof,'hosts':hosts})
-    with conn() as c:r=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
-    return {'data':rowdict(r)}
-
-@app.get('/api/assessments')
-def list_assessments():
-    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM assessments ORDER BY created_at DESC')]}
-@app.get('/api/assessments/{aid}')
-def get_assessment(aid:str):
-    with conn() as c:
-        a=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
-        if not a:raise HTTPException(404,'assessment not found')
-        return {'data':dict(a)}
-
-@app.post('/api/assessments/{aid}/artifacts')
-async def upload_artifact(aid:str,file:UploadFile=File(...)):
-    with conn() as c:
-        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
-    safe=Path(file.filename or 'artifact.bin').name; dst=ASSESS/aid/'inputs'/safe
-    MAX_UPLOAD=int(os.environ.get('APPLE_APPSEC_MAX_UPLOAD',str(8*1024*1024*1024)));total=0
-    with open(dst,'wb') as f:
-        while b:=await file.read(1024*1024):
-            total+=len(b)
-            if total>MAX_UPLOAD:
-                f.close();dst.unlink(missing_ok=True);raise HTTPException(413,f'artifact exceeds max upload size ({MAX_UPLOAD} bytes)')
-            f.write(b)
-    typ,platform=detect_type(safe); arid=uid('ART')
-    with conn() as c:c.execute('INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?)',(arid,aid,typ,str(dst),sha256(dst),dst.stat().st_size,platform,now()))
-    emit(aid,'artifact.ingested',f'Artifact ingested: {safe}',{'artifact_id':arid,'type':typ,'platform':platform})
-    run_id=_start_static_pass(aid)   # auto-kick background static analysis so scope populates on its own
-    with conn() as c:r=c.execute('SELECT * FROM artifacts WHERE id=?',(arid,)).fetchone()
-    d=rowdict(r); d['analysis_run_id']=run_id
-    return {'data':d}
-
-@app.get('/api/assessments/{aid}/artifacts')
-def artifacts(aid:str):
-    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM artifacts WHERE assessment_id=?',(aid,))]}
-
-@app.get('/api/assessments/{aid}/analysis')
-def analysis_status(aid:str):
-    """Background static-analysis status for the wizard/overview: running | done | failed | idle,
-    plus discovered-target and candidate counts so the scope list can be shown as it fills in."""
-    with conn() as c:
-        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
-        r=c.execute("SELECT status FROM runs WHERE assessment_id=? AND phase='STATIC_ANALYSIS' ORDER BY created_at DESC LIMIT 1",(aid,)).fetchone()
-        tg=c.execute('SELECT COUNT(*) n FROM targets WHERE assessment_id=?',(aid,)).fetchone()['n']
-        cand=c.execute('SELECT COUNT(*) n FROM hypotheses WHERE assessment_id=? AND target_id IS NULL',(aid,)).fetchone()['n']
-        arts=c.execute('SELECT COUNT(*) n FROM artifacts WHERE assessment_id=?',(aid,)).fetchone()['n']
-    return {'data':{'status':(r['status'] if r else 'idle'),'targets':tg,'candidates':cand,'artifacts':arts}}
 
 def _discover_targets(aid):
     """Extract URL candidates from each artifact's bytes -> targets (deduped) + an 'artifact-url-scan'
@@ -215,99 +121,11 @@ def _start_static_pass(aid):
     asyncio.create_task(asyncio.to_thread(static_pass_worker,aid,rid))
     return rid
 
-@app.post('/api/assessments/{aid}/passive-analysis')
-async def start_passive(aid:str):
-    rid=uid('RUN');t=now()
-    with conn() as c:c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PASSIVE_RECON','Profile application and discover targets',t,t))
-    asyncio.create_task(asyncio.to_thread(passive_worker,aid,rid))
-    with conn() as c:r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
-    return {'data':rowdict(r)}
 
-@app.get('/api/assessments/{aid}/targets')
-def list_targets(aid:str):
-    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM targets WHERE assessment_id=? ORDER BY host,base_path',(aid,))]}
-@app.put('/api/assessments/{aid}/scope')
-def confirm_scope(aid:str,x:ScopeConfirm):
-    with conn() as c:
-        for d in x.targets:c.execute('UPDATE targets SET decision=? WHERE id=? AND assessment_id=?',(d.decision,d.target_id,aid))
-        c.execute('UPDATE assessments SET scope_version=scope_version+1,status=?,capability_profile=?,updated_at=? WHERE id=?',('ready',x.capability_profile,now(),aid))
-    emit(aid,'scope.confirmed','Assessment scope confirmed',{'profile':x.capability_profile})
-    return {'data':{'confirmed':True}}
 
-@app.post('/api/assessments/{aid}/runs')
-def start_run(aid:str):
-    rid=uid('RUN');t=now()
-    with conn() as c:
-        active=c.execute("SELECT id FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchall()
-        if not active:raise HTTPException(400,'no active targets confirmed')
-        c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PENTEST_LOOP','Build hypotheses and run evidence-driven tests',t,t))
-    emit(aid,'qwen.decision','Assessment pentest loop started',{'run_id':rid})
-    with conn() as c:r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
-    return {'data':rowdict(r)}
 
-@app.get('/api/assessments/{aid}/runs')
-def runs(aid:str):
-    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM runs WHERE assessment_id=? ORDER BY created_at DESC',(aid,))]}
-@app.get('/api/assessments/{aid}/evidence')
-def evidence(aid:str):
-    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM evidence WHERE assessment_id=? ORDER BY created_at DESC',(aid,))]}
-@app.get('/api/assessments/{aid}/hypotheses')
-def hypotheses(aid:str):
-    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,))]}
-@app.get('/api/assessments/{aid}/candidates')
-def candidates(aid:str):
-    """Candidate leads bucketed by how far auto-resolution got them, so the report is not a pile of
-    'please investigate': validated (became findings), resolved (closed/benign — with the web-search
-    citation when research closed it), and unconfirmed (still needs investigation). Open leads that
-    carry a facts.resolution count as resolved even if still 'needs_work'."""
-    buckets={'validated':[],'resolved':[],'unconfirmed':[]}
-    with conn() as c:rows=[dict(r) for r in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,))]
-    for r in rows:
-        f=json.loads(r['facts']) if r.get('facts') else {}
-        item={'id':r['id'],'class':r['class'],'claim':r['claim'],'status':r['status'],'severity':r['severity'],'reason':r['reason'],'resolution':f.get('resolution')}
-        st=r['status']
-        if st=='validated':buckets['validated'].append(item)
-        elif st in ('rejected','expected_behavior','closed') or f.get('resolution'):buckets['resolved'].append(item)
-        else:buckets['unconfirmed'].append(item)
-    return {'data':{**buckets,'counts':{k:len(v) for k,v in buckets.items()}}}
-@app.get('/api/assessments/{aid}/findings')
-def findings(aid:str):
-    with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM findings WHERE assessment_id=?',(aid,))]}
-@app.get('/api/assessments/{aid}/events')
-async def event_stream(aid:str):
-    async def gen():
-        with conn() as c: old=[dict(r) for r in c.execute('SELECT * FROM events WHERE assessment_id=? ORDER BY seq',(aid,))]
-        for e in old: yield f"data: {json.dumps(e)}\n\n"
-        q=EVENTS.setdefault(aid,asyncio.Queue())
-        while True:
-            try:e=await asyncio.wait_for(q.get(),15);yield f"data: {json.dumps(e)}\n\n"
-            except asyncio.TimeoutError:yield ': keepalive\n\n'
-    return StreamingResponse(gen(),media_type='text/event-stream')
 
-@app.post('/api/assessments/{aid}/http-probe')
-async def http_probe(aid:str,x:HttpProbe):
-    import httpx
-    with conn() as c:t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone();a=c.execute('SELECT transport FROM assessments WHERE id=?',(aid,)).fetchone()
-    if not t:raise HTTPException(403,'target is not active in confirmed scope')
-    base=t['url']; from urllib.parse import urljoin,urlparse
-    url=urljoin(base,x.path); z=urlparse(url)
-    if z.hostname!=t['host']:raise HTTPException(403,'destination leaves confirmed target')
-    transport=json.loads(a['transport'] or '{}'); proxy=transport.get('proxy_url') if transport.get('mode')=='burp' else None
-    started=time.perf_counter()
-    async with httpx.AsyncClient(proxy=proxy,verify=transport.get('verify_tls',True),follow_redirects=False,timeout=30) as client:
-        r=await client.request(x.method,url,headers=x.headers,json=x.body if isinstance(x.body,(dict,list)) else None,content=x.body if isinstance(x.body,str) else None)
-    elapsed=time.perf_counter()-started; body=r.text[:100000]
-    path=ASSESS/aid/'evidence'/'raw'/f"{uid('HTTP')}.json"; path.write_text(json.dumps({'request':{'method':x.method,'url':url,'headers':'[REDACTED]'},'response':{'status':r.status_code,'headers':dict(r.headers),'body':body},'elapsed':elapsed},indent=2))
-    evid=uid('EV');
-    with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(evid,aid,'http',f'{x.method} {url} -> {r.status_code}',str(path),sha256(path),now()))
-    emit(aid,'evidence.created',f'HTTP evidence captured: {r.status_code}',{'evidence_id':evid,'elapsed':elapsed})
-    return {'data':{'evidence_id':evid,'status_code':r.status_code,'headers':dict(r.headers),'body_preview':body[:4000],'elapsed':elapsed}}
 
-@app.get('/api/evidence/{eid}/download')
-def download_evidence(eid:str):
-    with conn() as c:e=c.execute('SELECT path FROM evidence WHERE id=?',(eid,)).fetchone()
-    if not e:raise HTTPException(404,'evidence not found')
-    return FileResponse(e['path'])
 
 
 
@@ -320,19 +138,6 @@ with conn() as c:
       "CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY,assessment_id TEXT,format TEXT,path TEXT,sha256 TEXT,created_at TEXT)"]:
         c.execute(sql)
 
-@app.post('/api/assessments/{aid}/agent-run')
-async def agent_run(aid:str):
-    rid=uid('RUN');t=now()
-    with conn() as c:
-        active=c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone()
-        sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
-        cand=c.execute("SELECT 1 FROM hypotheses WHERE assessment_id=? AND target_id IS NULL AND status IN ('discovered','needs_work','unvalidated')",(aid,)).fetchone()
-        # start if there are confirmed URL targets, or an authorized artifact (scope confirmed) with static candidates to work
-        if not active and not (cand and sv and sv['scope_version']>=1):
-            raise HTTPException(400,'nothing to assess: confirm scope and run Deep Static Analysis (or confirm at least one active target)')
-        c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PENTEST_LOOP','Autonomous Qwen assessment',t,t))
-        gs=GraphState(assessment_id=aid,run_id=rid,phase='PLAN');c.execute('INSERT OR REPLACE INTO graph_states VALUES(?,?,?,?)',(rid,aid,gs.to_json(),now()))
-    asyncio.create_task(agent_loop(aid,rid));return {'data':{'run_id':rid,'status':'running'}}
 
 def _deep_static(aid):
     """Deep per-artifact static analysis: evidence + candidate hypotheses + coverage touches + target
@@ -383,16 +188,6 @@ def _deep_static(aid):
             except:pass
     return total_candidates
 
-@app.post('/api/assessments/{aid}/deep-passive-analysis')
-async def deep_passive(aid:str):
-    with conn() as c:has=bool(c.execute('SELECT 1 FROM artifacts WHERE assessment_id=?',(aid,)).fetchone())
-    if not has:raise HTTPException(400,'no artifacts')
-    total_candidates=await asyncio.to_thread(_deep_static,aid)
-    with conn() as c:
-        sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
-        if not (sv and (sv['scope_version'] or 0)>=1):   # never downgrade an already-authorized assessment back to scope_required
-            c.execute('UPDATE assessments SET status=?,updated_at=? WHERE id=?',('scope_required',now(),aid))
-    return {'data':{'completed':True,'candidate_hypotheses':total_candidates}}
 
 def _static_done(aid):
     # Passive always writes an 'artifact-url-scan' evidence row per artifact, so this stays
@@ -450,117 +245,14 @@ def _emit_pipeline_plan(aid,mode,eff):
     label=' → '.join(s['stage']+('' if s['status']=='enabled' else f"({s['status']})") for s in stages)
     emit(aid,'pipeline.plan',f'Pipeline ({eff or "all"} mode): {label}',{'mode':mode,'effective_mode':eff,'stages':stages})
 
-async def _orchestrate(aid):
-    """One autonomous pass: static discovery + deep static, apply any pre-authorized scope, then the agent loop,
-    SEQUENCED by the staged pipeline — the effective mode decides how far down we go (static → system →
-    runtime → dynamic). Static mode stops after the static stage; the per-tool mode gate keeps the agent's
-    device/traffic tools to the stages the mode allows. When NOT pre-authorized, it still stops at the scope
-    gate — that decision stays with the human."""
-    try:
-        mode=_effective_mode(aid)   # chosen mode == effective at the start of a run (unless a prior run dropped it)
-        if not _static_done(aid):
-            rid=uid('RUN');t=now()
-            with conn() as c:c.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?)',(rid,aid,'running','PASSIVE_RECON','Profile application and discover targets',t,t))
-            await asyncio.to_thread(passive_worker,aid,rid)   # discover URL targets from the build (static stage)
-            await deep_passive(aid)                           # deep static + candidate hypotheses (static stage)
-        eff=_effective_mode(aid);_emit_pipeline_plan(aid,mode,eff)
-        # static-only mode: the pipeline ends at the static stage — no device or traffic stages run
-        if _pipeline.stages_for(eff)==['static']:
-            emit(aid,'run.state','Static mode — pipeline complete at the static stage (build-only; no device or traffic). Review findings & candidates.',{});return
-        # if pre-authorized up front, apply the declared host scope to the freshly discovered targets (no human stop)
-        with conn() as c:sv=c.execute('SELECT scope_version FROM assessments WHERE id=?',(aid,)).fetchone()
-        if sv and (sv['scope_version'] or 0)>=1:_auto_scope(aid)
-        active,cand,scoped,tg=_run_gate(aid)
-        if active or (cand and scoped):
-            try:await agent_run(aid)                          # authorized -> run the autonomous loop
-            except HTTPException as e:emit(aid,'error',str(e.detail),{})
-        elif (not scoped) and (cand or tg):
-            emit(aid,'checkpoint.required','Static analysis complete — confirm scope & capability profile in the Scope tab to authorize the agent, then Run full assessment again',{})
-        else:
-            emit(aid,'run.state','Static analysis complete — no testable leads were discovered from the build',{})
-    except Exception as e:
-        emit(aid,'error',f'orchestration failed: {e}',{})
 
-@app.post('/api/assessments/{aid}/run-full')
-async def run_full(aid:str):
-    """Single orchestrated entry point: static analysis -> scope/authorization gate -> autonomous agent."""
-    with conn() as c:
-        a=c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone()
-        if not a:raise HTTPException(404,'assessment not found')
-        has_art=bool(c.execute('SELECT 1 FROM artifacts WHERE assessment_id=?',(aid,)).fetchone())
-        running=bool(c.execute("SELECT 1 FROM runs WHERE assessment_id=? AND status='running'",(aid,)).fetchone())
-    if not has_art:return {'data':{'status':'needs_artifact','message':'Upload a build first, then Run full assessment.'}}
-    if running:return {'data':{'status':'running','message':'A run is already in progress — see Activity.'}}
-    if _static_done(aid):   # static already ran: answer the gate synchronously so the user knows the next action
-        if _pipeline.stages_for(_effective_mode(aid))==['static']:
-            return {'data':{'status':'static_complete','message':'Static mode: static analysis is complete — review findings & candidates. No device or traffic stages run in this mode.'}}
-        active,cand,scoped,tg=_run_gate(aid)
-        if not (active or (cand and scoped)):
-            if (not scoped) and (cand or tg):
-                return {'data':{'status':'needs_scope','message':'Confirm scope & capability profile in the Scope tab to authorize the agent, then Run full assessment again.'}}
-            return {'data':{'status':'no_leads','message':'Static analysis found no testable leads; nothing for the agent to run.'}}
-    asyncio.create_task(_orchestrate(aid))
-    return {'data':{'status':'started','message':'Running: static analysis → scope gate → autonomous agent. Watch Activity.'}}
 
-@app.get('/api/assessments/{aid}/coverage')
-def get_coverage(aid:str):
-    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM coverage WHERE assessment_id=?',(aid,))]}
 
-@app.get('/api/assessments/{aid}/pipeline')
-def pipeline_status(aid:str):
-    """The staged pipeline for this assessment: the chosen + effective mode, and per-stage status
-    (done | enabled | dropped | excluded). 'done' = that stage has produced evidence; static counts the
-    url-scan evidence, the device/dynamic stages count tool evidence mapped to their stage."""
-    with conn() as c:
-        a=c.execute('SELECT mode,effective_mode FROM assessments WHERE id=?',(aid,)).fetchone()
-        if not a:raise HTTPException(404,'assessment not found')
-        mode=a['mode'] or '';eff=a['effective_mode'] or mode
-        static_done=bool(c.execute("SELECT 1 FROM evidence WHERE assessment_id=? AND kind='artifact-url-scan'",(aid,)).fetchone())
-        kinds=[r['kind'][5:] for r in c.execute("SELECT DISTINCT kind FROM evidence WHERE assessment_id=? AND kind LIKE 'tool-%'",(aid,)).fetchall()]
-    done={'static'} if static_done else set()
-    for name in kinds:
-        pv,nw=_tool_meta(name);done.add(_pipeline.stage_of_tool(name,pv,nw))
-    stages=[{'stage':s['stage'],'status':s['status'],'done':s['stage'] in done} for s in _pipeline.plan(mode,eff)]
-    return {'data':{'mode':mode,'effective_mode':eff,'stages':stages}}
 
 from backend.app import ledger as _ledger
 
-@app.get('/api/assessments/{aid}/ledger')
-def coverage_ledger(aid:str):
-    """File-level coverage ledger: every file in the extracted build, classified by what it is and
-    which static analyzers cover it, so the report can prove completeness (nothing silently ignored).
-    Computed live from each artifact's extracted workspace, so it always reflects the current build."""
-    with conn() as c:
-        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
-        arts=[dict(x) for x in c.execute('SELECT id,path FROM artifacts WHERE assessment_id=?',(aid,))]
-    files=[];extracted=0
-    for ar in arts:
-        ws=ASSESS/aid/'workspace'/ar['id']
-        if not ws.exists():continue
-        extracted+=1
-        for p in ws.rglob('*'):
-            if p.is_symlink() or not p.is_file():continue
-            try:size=p.stat().st_size
-            except Exception:size=0
-            files.append((str(p.relative_to(ws)),size))
-    led=_ledger.build_ledger(files)
-    led['artifacts']=len(arts);led['extracted']=extracted
-    led['entries']=led['entries'][:3000]   # cap payload; summary counts are always over the full set
-    return {'data':led}
 
-@app.post('/api/assessments/{aid}/reports')
-def create_report(aid:str):
-    with conn() as c:
-        a=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone();finds=[dict(x) for x in c.execute("SELECT * FROM findings WHERE assessment_id=? AND status='validated'",(aid,))];cov=[dict(x) for x in c.execute('SELECT * FROM coverage WHERE assessment_id=?',(aid,))]
-    if not a:raise HTTPException(404,'assessment not found')
-    path=ASSESS/aid/'reports';path.mkdir(exist_ok=True);pdf=path/f"{a['name'].replace(' ','_')}_report.pdf";build_pdf(pdf,dict(a),finds,cov,['Report is limited to the tested artifacts, targets, roles and runtime states.'])
-    rid=uid('RPT');
-    with conn() as c:c.execute('INSERT INTO reports VALUES(?,?,?,?,?,?)',(rid,aid,'pdf',str(pdf),sha256(pdf),now()))
-    return FileResponse(pdf,media_type='application/pdf',filename=pdf.name)
 
-@app.get('/api/assessments/{aid}/reports')
-def list_reports(aid:str):
-    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM reports WHERE assessment_id=?',(aid,))]}
 
 
 
@@ -581,49 +273,10 @@ register(ToolDefinition('mac_pkg_expand','1.0','Expand macOS package'),mac_pkg_e
 register(ToolDefinition('mac_dmg_inventory','1.0','Mount and inventory DMG'),mac_dmg_inventory)
 register(ToolDefinition('ios_ssh_profile','1.0','Discover jailbroken iOS SSH profile',False,False,'device_mobile'),device_ssh_profile)
 
-@app.get('/api/tools')
-def tool_catalog(): return {'data':catalog()}
 
-@app.post('/api/runs/{rid}/pause')
-def pause_run(rid:str):
-    with conn() as c:
-        r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
-        if not r:raise HTTPException(404,'run not found')
-        c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('paused',now(),rid))
-    emit(r['assessment_id'],'run.state','Run paused',{'run_id':rid});return {'data':{'id':rid,'status':'paused'}}
 
-@app.post('/api/runs/{rid}/resume')
-async def resume_run(rid:str):
-    with conn() as c:
-        r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
-        if not r:raise HTTPException(404,'run not found')
-        c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('running',now(),rid))
-        has_state=bool(c.execute('SELECT 1 FROM graph_states WHERE run_id=?',(rid,)).fetchone())
-    emit(r['assessment_id'],'run.state','Run resumed',{'run_id':rid})
-    if has_state and r['phase']=='PENTEST_LOOP':  # re-enter the autonomous loop from persisted graph state
-        asyncio.create_task(agent_loop(r['assessment_id'],rid))
-    return {'data':{'id':rid,'status':'running'}}
 
-@app.post('/api/runs/{rid}/cancel')
-def cancel_run(rid:str):
-    with conn() as c:
-        r=c.execute('SELECT * FROM runs WHERE id=?',(rid,)).fetchone()
-        if not r:raise HTTPException(404,'run not found')
-        c.execute('UPDATE runs SET status=?,updated_at=? WHERE id=?',('cancelled',now(),rid))
-    emit(r['assessment_id'],'run.state','Run cancelled',{'run_id':rid});return {'data':{'id':rid,'status':'cancelled'}}
 
-@app.post('/api/assessments/{aid}/validate-hypotheses')
-def validate_all(aid:str):
-    with conn() as c:
-        hs=[dict(x) for x in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,))]
-        scoped=bool(c.execute("SELECT 1 FROM targets WHERE assessment_id=? AND decision='active'",(aid,)).fetchone())
-        ev=[dict(x) for x in c.execute('SELECT * FROM evidence WHERE assessment_id=?',(aid,))]
-        result=[]
-        for h in hs:
-            status,gates=evaluate_hypothesis({'facts':{}},ev,scoped)
-            c.execute('UPDATE hypotheses SET status=?,reason=?,updated_at=? WHERE id=?',(status,'; '.join(f'{g.gate}:{g.reason}' for g in gates),now(),h['id']))
-            result.append({'id':h['id'],'status':status,'gates':[g.__dict__ for g in gates]})
-    return {'data':result}
 
 
 from backend.app.hermes import detect_hbc,find_hbcdump,hbc_strings
@@ -648,24 +301,8 @@ from backend.app.keychain import inspect_snapshot
 from backend.app.coverage import seed_coverage
 register(ToolDefinition('keychain_inspect_snapshot','1.0','Inspect copied Keychain DB/WAL/SHM metadata'),inspect_snapshot)
 
-@app.post('/api/assessments/{aid}/coverage/seed')
-def coverage_seed(aid:str):
-    with conn() as c: seed_coverage(c,aid)
-    return get_coverage(aid)
 
-@app.get('/api/assessments/{aid}/audit')
-def audit(aid:str):
-    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM events WHERE assessment_id=? ORDER BY seq DESC LIMIT 2000',(aid,))]}
 
-@app.delete('/api/assessments/{aid}')
-def delete_assessment(aid:str):
-    with conn() as c:
-        if c.execute("SELECT 1 FROM runs WHERE assessment_id=? AND status='running'",(aid,)).fetchone():raise HTTPException(409,'cannot delete an active assessment')
-        for t in ['reports','coverage','findings','hypotheses','evidence','runs','targets','artifacts','events']:
-            try:c.execute(f'DELETE FROM {t} WHERE assessment_id=?',(aid,))
-            except sqlite3.OperationalError:pass
-        c.execute('DELETE FROM assessments WHERE id=?',(aid,))
-    shutil.rmtree(ASSESS/aid,ignore_errors=True);return {'data':{'deleted':True}}
 
 
 from backend.app.graph_runtime import GraphState,next_phase
@@ -709,49 +346,10 @@ import socket as _socket
 from backend.app import preflight as _pf
 from backend.app.device import ssh_password_exec as _ssh_pw
 
-class DeviceReg(BaseModel):
-    host:str; ssh_user:str; password:str; bundle_id:str|None=None; port:int=22
 
-@app.post('/api/assessments/{aid}/device')
-def register_device(aid:str,x:DeviceReg):
-    with conn() as c:
-        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
-    h=VAULT.put(x.password,'device-ssh')          # password kept ONLY as a vault handle; never persisted or echoed
-    with conn() as c:c.execute('INSERT OR REPLACE INTO devices VALUES(?,?,?,?,?,?)',(aid,x.host,x.ssh_user,h,x.bundle_id,now()))
-    return {'data':{'host':x.host,'ssh_user':x.ssh_user,'bundle_id':x.bundle_id,'registered':True}}
 
-@app.get('/api/assessments/{aid}/device')
-def get_device(aid:str):
-    """Registered-device metadata for the UI (never the password — that lives only in the vault)."""
-    with conn() as c:d=c.execute('SELECT host,ssh_user,bundle_id,created_at FROM devices WHERE assessment_id=?',(aid,)).fetchone()
-    if not d:return {'data':{'registered':False}}
-    return {'data':{'registered':True,'host':d['host'],'ssh_user':d['ssh_user'],'bundle_id':d['bundle_id'],'created_at':d['created_at']}}
 
-@app.get('/api/assessments/{aid}/device/apps')
-def device_apps(aid:str):
-    """Installed apps on the connected device (frida-ps -Uia equivalent, via the Frida bindings) for the
-    target picker. Uses the registered device session when present, else a plain USB device. Returns a
-    friendly empty list + error (never a 500) when the device/frida is not reachable, so the UI can guide."""
-    with conn() as c:
-        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
-    sess=_device_session(aid) or DeviceSession(transport='usb')
-    res=frida_enumerate_apps(RealFridaEngine(sess))
-    if res.status!='ok':
-        return {'data':{'apps':[],'count':0,'error':'; '.join(res.limitations) or 'could not list installed apps'}}
-    apps=sorted(res.facts.get('apps',[]),key=lambda a:(a.get('name') or a.get('identifier') or '').lower())
-    return {'data':{'apps':apps,'count':len(apps),'error':''}}
 
-class BundlePick(BaseModel): bundle_id:str
-@app.put('/api/assessments/{aid}/device/bundle')
-def set_device_bundle(aid:str,x:BundlePick):
-    """Set just the target bundle id on the already-registered device (used by the app picker) without
-    re-sending SSH creds. 404 when no device is registered yet — the picker then only fills the field."""
-    b=(x.bundle_id or '').strip() or None
-    with conn() as c:
-        if not c.execute('SELECT 1 FROM devices WHERE assessment_id=?',(aid,)).fetchone():raise HTTPException(404,'no device registered')
-        c.execute('UPDATE devices SET bundle_id=? WHERE assessment_id=?',(b,aid))
-    emit(aid,'device.target',f'Target app set to {b}' if b else 'Target app cleared',{'bundle_id':b})
-    return {'data':{'bundle_id':b}}
 
 # ---------- bypass-failure handling: a working defense is a finding + a reason to fall to the mode below ----------
 from backend.app import bypass as _bypass
@@ -784,24 +382,8 @@ def _maybe_bypass_fallthrough(aid,tool_name,args,result):
     with conn() as c:summ=apply_bypass_failure(aid,kind,c)
     if summ:emit(aid,'bypass.fallthrough',f"{kind}: "+(f"dropped to {summ['effective_mode']}" if summ['dropped'] else 'recorded (no mode change)'),summ)
 
-class BypassReport(BaseModel): bypass:Literal['ssl_pinning','jailbreak_detection','frida_attach']
-@app.post('/api/assessments/{aid}/bypass-failure')
-def report_bypass_failure(aid:str,x:BypassReport):
-    """Manually record a bypass failure (defense present) and fall to the mode below. The run loop does
-    this automatically for the ssl_unpin/jb_bypass recipes; this endpoint also covers frida_attach."""
-    with conn() as c:
-        if not c.execute('SELECT 1 FROM assessments WHERE id=?',(aid,)).fetchone():raise HTTPException(404,'assessment not found')
-        summ=apply_bypass_failure(aid,x.bypass,c)
-    if summ:emit(aid,'bypass.fallthrough',f"{x.bypass}: "+(f"dropped to {summ['effective_mode']}" if summ['dropped'] else 'recorded'),summ)
-    return {'data':summ}
 
 # ---------- Stage 1: MCP server registry (configure external MCP connectors from the UI) ----------
-class McpServerReg(BaseModel):
-    name:str; url:str; transport:str='http'; token:str|None=None; enabled:bool=True; token_env:str=''
-class McpTokenUpdate(BaseModel):
-    token:str
-class McpTokenEnv(BaseModel):
-    token_env:str
 
 def _mcp_public(r):
     env=(r['token_env'] or '') if 'token_env' in r.keys() else ''
@@ -809,98 +391,12 @@ def _mcp_public(r):
             'enabled':bool(r['enabled']),'has_token':bool(r['secret_handle']),'token_env':env,
             'last_status':r['last_status'],'tool_count':r['tool_count']}
 
-@app.get('/api/mcp-servers')
-def list_mcp_servers():
-    with conn() as c:
-        rows=c.execute('SELECT * FROM mcp_servers ORDER BY created_at').fetchall()
-    return {'data':[_mcp_public(r) for r in rows]}   # never returns the token
 
-@app.post('/api/mcp-servers')
-def add_mcp_server(x:McpServerReg):
-    if not x.name.strip() or not x.url.strip():raise HTTPException(400,'name and url are required')
-    sid=uuid.uuid4().hex
-    env=(x.token_env or '').strip()
-    tok=x.token or (os.environ.get(env) if env else None)   # explicit token, else seed from the named env var
-    h=VAULT.put(tok,'mcp-token') if tok else None           # token only as a vault handle; never persisted/echoed
-    with conn() as c:
-        c.execute('INSERT INTO mcp_servers(id,name,transport,url,secret_handle,enabled,last_status,tool_count,token_env,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                  (sid,x.name.strip(),x.transport,x.url.strip(),h,1 if x.enabled else 0,None,None,env,now()))
-        r=c.execute('SELECT * FROM mcp_servers WHERE id=?',(sid,)).fetchone()
-    return {'data':_mcp_public(r)}
 
-@app.delete('/api/mcp-servers/{sid}')
-def delete_mcp_server(sid:str):
-    with conn() as c:
-        row=c.execute('SELECT secret_handle FROM mcp_servers WHERE id=?',(sid,)).fetchone()
-        if not row:raise HTTPException(404,'mcp server not found')
-        if row['secret_handle']:VAULT.delete(row['secret_handle'])
-        c.execute('DELETE FROM mcp_servers WHERE id=?',(sid,))
-    return {'data':{'deleted':True}}
 
-@app.post('/api/mcp-servers/{sid}/toggle')
-def toggle_mcp_server(sid:str):
-    with conn() as c:
-        row=c.execute('SELECT enabled FROM mcp_servers WHERE id=?',(sid,)).fetchone()
-        if not row:raise HTTPException(404,'mcp server not found')
-        newv=0 if row['enabled'] else 1
-        c.execute('UPDATE mcp_servers SET enabled=? WHERE id=?',(newv,sid))
-    return {'data':{'enabled':bool(newv)}}
 
-@app.post('/api/mcp-servers/{sid}/token')
-def set_mcp_token(sid:str, x:McpTokenUpdate):
-    # Re-provision a connector's bearer token into the in-memory vault without
-    # creating a duplicate server. The token is never persisted to disk; after a
-    # restart it must be re-saved (the vault is cleared). Replaces any old handle.
-    if not x.token.strip():raise HTTPException(400,'token is required')
-    with conn() as c:
-        row=c.execute('SELECT secret_handle FROM mcp_servers WHERE id=?',(sid,)).fetchone()
-        if not row:raise HTTPException(404,'mcp server not found')
-        if row['secret_handle']:VAULT.delete(row['secret_handle'])
-        h=VAULT.put(x.token,'mcp-token')
-        c.execute('UPDATE mcp_servers SET secret_handle=? WHERE id=?',(h,sid))
-    return {'data':{'ok':True}}
 
-@app.post('/api/mcp-servers/{sid}/token-env')
-def set_mcp_token_env(sid:str, x:McpTokenEnv):
-    # Bind the connector to an env var that holds its token. Only the var NAME is
-    # stored; the token is re-seeded from the environment on every startup. Seed now
-    # too (if the var is set) so it works without a restart. Clear by passing ''.
-    env=(x.token_env or '').strip()
-    with conn() as c:
-        row=c.execute('SELECT secret_handle FROM mcp_servers WHERE id=?',(sid,)).fetchone()
-        if not row:raise HTTPException(404,'mcp server not found')
-        c.execute('UPDATE mcp_servers SET token_env=? WHERE id=?',(env,sid))
-        seeded=False
-        if env and os.environ.get(env):
-            if row['secret_handle']:VAULT.delete(row['secret_handle'])
-            h=VAULT.put(os.environ[env],'mcp-token')
-            c.execute('UPDATE mcp_servers SET secret_handle=? WHERE id=?',(h,sid))
-            seeded=True
-    return {'data':{'ok':True,'token_env':env,'seeded':seeded,'env_present':bool(env and os.environ.get(env))}}
 
-@app.post('/api/mcp-servers/{sid}/test')
-def test_mcp_server(sid:str):
-    from backend.app.mcp_client import probe
-    with conn() as c:
-        row=c.execute('SELECT url,transport,secret_handle FROM mcp_servers WHERE id=?',(sid,)).fetchone()
-        if not row:raise HTTPException(404,'mcp server not found')
-    token=None; token_expired=False
-    if row['secret_handle']:
-        try:token=VAULT.get(row['secret_handle'])
-        except KeyError:token_expired=True   # vault is in-memory; cleared on restart -> re-save the token
-    res=probe(row['url'],token=token,transport=row['transport'])
-    status='connected' if res.get('ok') else 'failed'
-    tools_json=json.dumps(res.get('tools_full')) if res.get('ok') and res.get('tools_full') else None
-    with conn() as c:
-        if tools_json is not None:
-            c.execute('UPDATE mcp_servers SET last_status=?,tool_count=?,tools_json=? WHERE id=?',(status,res.get('tool_count'),tools_json,sid))
-        else:
-            c.execute('UPDATE mcp_servers SET last_status=?,tool_count=? WHERE id=?',(status,res.get('tool_count'),sid))
-    safe={'ok':res.get('ok'),'tool_count':res.get('tool_count'),'server_name':res.get('server_name'),
-          'server_version':res.get('server_version'),'protocol':res.get('protocol'),'variant':res.get('variant'),
-          'tools':res.get('tools'),'error':res.get('error')}   # token is never echoed back
-    if token_expired:safe['note']='token handle expired (server restarted) — re-save the token'
-    return {'data':safe}
 
 # ---------- Stage 2: expose enabled MCP servers' tools to the agent via a gated bridge tool ----------
 import functools as _functools
@@ -946,9 +442,6 @@ def mcp_tool_catalog(full=False):
         out.append(entry)
     return out
 
-@app.get('/api/mcp-tools')
-def list_mcp_tools():
-    return {'data':mcp_tool_catalog()}
 
 def _pf_port_free(port):
     try:s=_socket.socket();s.settimeout(0.3);r=s.connect_ex(('127.0.0.1',int(port)));s.close();return r!=0
@@ -1066,102 +559,20 @@ def _heal_start_frida(host,user,pw,prefix):
 
 _HEAL_EXEC={'start_frida_server':_heal_start_frida}
 
-@app.get('/api/assessments/{aid}/preflight')
-def preflight_endpoint(aid:str):
-    with conn() as c:
-        row=c.execute('SELECT mode FROM assessments WHERE id=?',(aid,)).fetchone()
-        if not row:raise HTTPException(404,'assessment not found')
-    p=gather_preflight(aid);out=_pf.build_checks(p,(row['mode'] or ''));out['identity']=_pf_identity(p)
-    return {'data':out}
 
-@app.post('/api/assessments/{aid}/preflight/heal')
-def preflight_heal(aid:str):
-    """Attempt the SAFE auto-heal actions plan_heal() selects for the current device state (start
-    frida-server, …), over SSH, then re-gather and return the fresh checklist. User-initiated only."""
-    with conn() as c:
-        row=c.execute('SELECT mode FROM assessments WHERE id=?',(aid,)).fetchone()
-        if not row:raise HTTPException(404,'assessment not found')
-        dev=c.execute('SELECT * FROM devices WHERE assessment_id=?',(aid,)).fetchone()
-    mode=(row['mode'] or '');p=gather_preflight(aid);before=_pf.build_checks(p,mode)['level'];plan=_pf.plan_heal(p,mode);results=[]
-    if plan:
-        pw=None
-        if dev:
-            try:pw=VAULT.get(dev['secret_handle'])
-            except Exception:pw=None
-        prefix=p.get('jb_prefix') or ''
-        for act in plan:
-            fn=_HEAL_EXEC.get(act.key)
-            if pw is None or not dev or not fn:
-                results.append({**act.to_dict(),'ok':False,'detail':'device credential unavailable — re-register the device' if (pw is None or not dev) else 'no executor for this action'})
-            else:
-                ok,detail=fn(dev['host'],dev['ssh_user'],pw,prefix);results.append({**act.to_dict(),'ok':ok,'detail':detail})
-            emit(aid,'preflight.heal',f"{act.label}: {('ok' if results[-1]['ok'] else 'failed')}",{'action':act.key,'ok':results[-1]['ok']})
-    p2=gather_preflight(aid);after=_pf.build_checks(p2,mode);after['identity']=_pf_identity(p2)
-    return {'data':{'before_level':before,'after_level':after['level'],'actions':results,'checks':after}}
 
-class RawRequestImport(BaseModel):
-    raw_request:str
-    scheme:Literal['http','https']='https'
 
-@app.post('/api/assessments/{aid}/request-templates/import')
-def import_request(aid:str,x:RawRequestImport):
-    t=parse_raw_http(x.raw_request,x.scheme);tid=uid('REQ')
-    with conn() as c:c.execute('INSERT INTO request_templates VALUES(?,?,?,?,?,?,?,?)',(tid,aid,t.method,t.url,json.dumps(t.headers),t.body,json.dumps(t.secret_handles),now()))
-    emit(aid,'request.imported','HTTP request template imported',{'request_template_id':tid,'url':t.url,'secret_handle_count':len(t.secret_handles)})
-    return {'data':{'id':tid,**t.model_dump()}}
 
-@app.get('/api/assessments/{aid}/request-templates')
-def request_templates(aid:str):
-    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM request_templates WHERE assessment_id=?',(aid,))]}
 
-@app.get('/api/runs/{rid}/graph-state')
-def graph_state(rid:str):
-    with conn() as c:r=c.execute('SELECT * FROM graph_states WHERE run_id=?',(rid,)).fetchone()
-    if not r:raise HTTPException(404,'graph state not found')
-    return {'data':json.loads(r['state_json'])}
 
-@app.post('/api/runs/{rid}/graph-transition/{event}')
-def graph_transition(rid:str,event:str):
-    with conn() as c:r=c.execute('SELECT * FROM graph_states WHERE run_id=?',(rid,)).fetchone()
-    if not r:raise HTTPException(404,'graph state not found')
-    try:s=next_phase(GraphState.from_json(r['state_json']),event)
-    except ValueError as e:raise HTTPException(409,str(e))
-    with conn() as c:c.execute('UPDATE graph_states SET state_json=?,updated_at=? WHERE run_id=?',(s.to_json(),now(),rid))
-    emit(s.assessment_id,'run.state',f'Graph transitioned to {s.phase}',{'run_id':rid,'phase':s.phase,'event':event})
-    return {'data':json.loads(s.to_json())}
 
-@app.get('/api/assessments/{aid}/budgets')
-def assessment_budgets(aid:str):
-    with conn() as c:row=c.execute('SELECT state_json FROM graph_states WHERE assessment_id=? ORDER BY updated_at DESC LIMIT 1',(aid,)).fetchone()
-    u=(json.loads(row['state_json']).get('usage') if row else None) or {}
-    usage=Usage(**{k:u.get(k,0) for k in Usage().__dict__})
-    b=Budget()
-    return {'data':{'limits':b.__dict__,'usage':usage.__dict__,'exhausted':check(b,usage)}}
 
 
 from backend.app.api_testing import parameter_probe,graphql_operations,PAYLOADS
 register(ToolDefinition('http_parameter_probe','1.0','Run bounded parameter payload probes',True,True,side_effect_class='read_only'),parameter_probe)
 register(ToolDefinition('graphql_operation_catalog','1.0','Catalog GraphQL operations from schema'),graphql_operations)
 
-class ParameterProbeRequest(BaseModel):
-    target_id:str
-    method:str='POST'
-    headers:dict[str,str]={}
-    body:dict[str,Any]
-    parameter:str
-    payload_class:Literal['sqli','nosqli','ssti','traversal','ssrf','cmdi']
 
-@app.post('/api/assessments/{aid}/parameter-probe')
-async def run_parameter_probe(aid:str,x:ParameterProbeRequest):
-    with conn() as c:
-        t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone();a=c.execute('SELECT transport FROM assessments WHERE id=?',(aid,)).fetchone()
-    if not t:raise HTTPException(403,'target not confirmed active')
-    tr=json.loads(a['transport'] or '{}');proxy=tr.get('proxy_url') if tr.get('mode')=='burp' else None
-    result=await parameter_probe(x.method,t['url'],x.headers,x.body,x.parameter,PAYLOADS[x.payload_class],proxy,tr.get('verify_tls',True))
-    path=ASSESS/aid/'evidence'/'raw'/f'{uid("PROBE")}.json';path.write_text(json.dumps(result.model_dump(),indent=2,default=str));eid=uid('EV')
-    with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'probe-{x.payload_class}',f'{x.payload_class} probe on {x.parameter}: {len(result.facts.get("interesting",[]))} interesting',str(path),sha256(path),now()))
-    emit(aid,'evidence.created',f'{x.payload_class} probe complete',{'evidence_id':eid,'interesting':len(result.facts.get('interesting',[]))})
-    return {'data':{'evidence_id':eid,**result.model_dump()}}
 
 
 from backend.app.findings import correlate_hypotheses,severity_for
@@ -1171,33 +582,10 @@ from backend.app.snapshots import snapshot_tree,diff_snapshots
 register(ToolDefinition('snapshot_tree','1.0','Capture local filesystem snapshot'),snapshot_tree)
 register(ToolDefinition('snapshot_diff','1.0','Compare local filesystem snapshots'),diff_snapshots)
 
-class CurlExportRequest(BaseModel):
-    method:str
-    url:str
-    headers:dict[str,str]={}
-    body:str|None=None
 
-@app.post('/api/assessments/{aid}/curl-export')
-def curl_export(aid:str,x:CurlExportRequest):
-    return {'data':{'curl':to_curl(x.method,x.url,x.headers,x.body,True)}}
 
-@app.post('/api/assessments/{aid}/correlate-findings')
-def correlate_findings_endpoint(aid:str):
-    with conn() as c:
-        rows=c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,)).fetchall()
-        findings=correlate_hypotheses(_hyp_dicts(rows))  # correlate_hypotheses only emits validated ones
-        for f in findings:
-            c.execute('INSERT OR REPLACE INTO findings VALUES(?,?,?,?,?,?,?,?)',(f['id'],aid,f['title'],f['severity'],'validated',f['description'],json.dumps(f['evidence_ids']),now()))
-    return {'data':findings}
 
-class ObservationClassifyRequest(BaseModel):
-    type:str
-    value:Any
-    source:str|None=None
-    claim:str|None=None
 
-@app.post('/api/observations/classify')
-def observation_classify(x:ObservationClassifyRequest):return {'data':classify_observation(x.model_dump())}
 
 
 from backend.app.importers import import_har,import_postman,import_openapi
@@ -1210,118 +598,18 @@ register(ToolDefinition('import_openapi','1.0','Import OpenAPI schema'),import_o
 register(ToolDefinition('cors_check','1.0','Run CORS preflight check',True,True),cors_check)
 register(ToolDefinition('tls_certificate','1.0','Inspect TLS certificate',True,True),tls_certificate)
 
-@app.post('/api/assessments/{aid}/imports/{kind}')
-def structured_import(aid:str,kind:str,artifact_id:str):
-    with conn() as c:a=c.execute('SELECT * FROM artifacts WHERE id=? AND assessment_id=?',(artifact_id,aid)).fetchone()
-    if not a:raise HTTPException(404,'artifact not found')
-    fn={'har':import_har,'postman':import_postman,'openapi':import_openapi}.get(kind)
-    if not fn:raise HTTPException(400,'unknown import kind')
-    r=fn(Path(a['path']));path=ASSESS/aid/'evidence'/'raw'/f'import_{kind}_{artifact_id}.json';path.write_text(json.dumps(r.model_dump(),indent=2,default=str));eid=uid('EV')
-    with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'import-{kind}',f'{kind} import: {r.status}',str(path),sha256(path),now()))
-    return {'data':{'evidence_id':eid,**r.model_dump()}}
 
-@app.post('/api/assessments/{aid}/export')
-def archive_export(aid:str,include_raw:bool=False):
-    path=ASSESS/aid/'reports';path.mkdir(exist_ok=True);out=path/f'{aid}_assessment.zip';r=export_assessment(DATA,aid,out,include_raw)
-    if r.status!='ok':raise HTTPException(400,r.limitations)
-    return FileResponse(out,media_type='application/zip',filename=out.name)
 
-@app.get('/api/assessments/{aid}/full-report')
-@app.post('/api/assessments/{aid}/full-report')
-def full_report(aid:str):
-    with conn() as c:
-        a=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone();f=[dict(x) for x in c.execute("SELECT * FROM findings WHERE assessment_id=? AND status='validated'",(aid,))];cov=[dict(x) for x in c.execute('SELECT * FROM coverage WHERE assessment_id=?',(aid,))];hs=[dict(x) for x in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,))]
-    if not a:raise HTTPException(404,'assessment not found')
-    d=ASSESS/aid/'reports';d.mkdir(exist_ok=True);out=d/f"{a['name'].replace(' ','_')}_full_report.pdf";build_full_report(out,dict(a),f,cov,hs,['Results are limited to tested scope and states.','Environment-dependent Apple/device tests may remain blocked.'])
-    return FileResponse(out,media_type='application/pdf',filename=out.name)
 
-class TargetCheckRequest(BaseModel): target_id:str
-@app.post('/api/assessments/{aid}/cors-check')
-async def target_cors(aid:str,x:TargetCheckRequest):
-    with conn() as c:t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone();a=c.execute('SELECT transport FROM assessments WHERE id=?',(aid,)).fetchone()
-    if not t:raise HTTPException(403,'target not active')
-    tr=json.loads(a['transport'] or '{}');r=await cors_check(t['url'],tr.get('proxy_url') if tr.get('mode')=='burp' else None,tr.get('verify_tls',True));return {'data':r.model_dump()}
-@app.post('/api/assessments/{aid}/tls-check')
-def target_tls(aid:str,x:TargetCheckRequest):
-    with conn() as c:t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone()
-    if not t:raise HTTPException(403,'target not active')
-    return {'data':tls_certificate(t['url']).model_dump()}
 
-@app.post('/api/assessments/{aid}/targets/{tid}/web-scan')
-async def target_web_scan(aid:str,tid:str):
-    """Passive HTTP/CORS/TLS probe of a confirmed target -> candidate hypotheses (target-scoped) + coverage."""
-    import httpx
-    from urllib.parse import urlparse
-    from backend.app import net_hypotheses
-    with conn() as c:
-        t=c.execute("SELECT * FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(tid,aid)).fetchone()
-        a=c.execute('SELECT transport FROM assessments WHERE id=?',(aid,)).fetchone()
-    if not t:raise HTTPException(403,'target not active')
-    tr=json.loads((a['transport'] if a else None) or '{}');proxy=tr.get('proxy_url') if tr.get('mode')=='burp' else None;verify=tr.get('verify_tls',True)
-    url=t['url'];probes={}
-    def _save(kind,facts):
-        p=ASSESS/aid/'evidence'/'raw'/f'{uid("WEB")}.json';p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(facts,indent=2,default=str));eid=uid('EV')
-        with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'web-{kind}',redact_text(f'{kind} on {t["host"]}'),str(p),sha256(p),now()))
-        return eid
-    try:
-        async with httpx.AsyncClient(proxy=proxy,verify=verify,follow_redirects=False,timeout=20) as cl:r=await cl.get(url)
-        hf={'url':url,'is_https':urlparse(url).scheme=='https','status':r.status_code,'headers':dict(r.headers),'set_cookie':r.headers.get_list('set-cookie')}
-        probes['http']=(_save('http',hf),hf)
-    except Exception as e:emit(aid,'error','web-scan http failed',{'error':str(e)})
-    try:
-        cr=await cors_check(url,proxy,verify)
-        if cr.facts:probes['cors']=(_save('cors',cr.facts),cr.facts)
-    except Exception as e:emit(aid,'error','web-scan cors failed',{'error':str(e)})
-    try:
-        tz=tls_certificate(url)
-        if tz.facts:probes['tls']=(_save('tls',tz.facts),tz.facts)
-    except Exception as e:emit(aid,'error','web-scan tls failed',{'error':str(e)})
-    hyps,touches=net_hypotheses.derive(probes);created=[]
-    with conn() as c:
-        seed_coverage(c,aid)
-        for h in hyps:
-            hid=uid('HYP');req='; '.join(h['facts'].get('required_evidence') or [])
-            c.execute('INSERT INTO hypotheses(id,assessment_id,class,claim,status,reason,created_at,updated_at,facts,evidence_ids,target_id,severity,title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(hid,aid,h['class'],h['claim'],h['status'],'Candidate from passive web scan; required evidence: '+req,now(),now(),json.dumps(h['facts']),json.dumps(h['evidence_ids']),tid,h['severity'],h['claim']))
-            created.append((hid,h))
-        agg={}
-        for tch in touches:
-            cur=agg.setdefault(tch['control'],{'status':'reviewed','ev':set(),'lim':set()})
-            if tch['status']=='in_progress':cur['status']='in_progress'
-            cur['ev'].update(tch['evidence_ids']);cur['lim'].add(tch['limitations'])
-        for control,v in agg.items():
-            row=c.execute('SELECT evidence_ids FROM coverage WHERE assessment_id=? AND control=?',(aid,control)).fetchone()
-            prev=set(json.loads(row['evidence_ids']) if row and row['evidence_ids'] else [])
-            c.execute('UPDATE coverage SET status=?,evidence_ids=?,limitations=? WHERE assessment_id=? AND control=?',(v['status'],json.dumps(sorted(prev|v['ev'])),' '.join(sorted(v['lim'])),aid,control))
-    for hid,h in created:emit(aid,'hypothesis.created',f"{h['class']}: {h['claim']}",{'hypothesis_id':hid,'severity':h['severity'],'status':h['status'],'target_id':tid})
-    return {'data':{'target_id':tid,'candidate_hypotheses':len(created),'probes':sorted(probes.keys())}}
 
 
 from backend.app.ios_runtime import keychain_copy_commands,validate_keychain_set
 from backend.app.hermes_cache import register_toolchain as hermes_register_toolchain,resolve as hermes_resolve
 from backend.app.agent_runtime import AgentRuntime
 
-class HermesRegisterRequest(BaseModel):
-    hbc_version:int
-    hbcdump_path:str
-    source_ref:str
-@app.post('/api/toolchains/hermes/register')
-def hermes_register(x:HermesRegisterRequest):
-    cache=DATA/'toolchains'/'hermes';cache.mkdir(parents=True,exist_ok=True);r=hermes_register_toolchain(cache,x.hbc_version,Path(x.hbcdump_path),x.source_ref)
-    if r.status!='ok':raise HTTPException(400,r.limitations)
-    return {'data':r.model_dump()}
-@app.get('/api/toolchains/hermes/{version}')
-def hermes_get(version:int):return {'data':hermes_resolve(DATA/'toolchains'/'hermes',version).model_dump()}
 
-@app.get('/api/ios/keychain-copy-commands')
-def ios_keychain_copy_commands(destination:str='/var/mobile/kc-snapshot'):
-    return {'data':{'commands':keychain_copy_commands(destination),'note':'Run as root on the authorized test iPhone, then SCP all DB/WAL/SHM files together.'}}
 
-class AgentSmokeRequest(BaseModel): context:dict[str,Any]={}
-@app.post('/api/assessments/{aid}/agent-smoke')
-async def agent_smoke(aid:str,x:AgentSmokeRequest):
-    with conn() as c:a=c.execute('SELECT * FROM assessments WHERE id=?',(aid,)).fetchone()
-    if not a:raise HTTPException(404,'assessment not found')
-    rt=AgentRuntime(a['model'],os.getenv('OLLAMA_URL','http://127.0.0.1:11434'));return {'data':await rt.next(x.context)}
 
 
 from backend.app.recovery import recover_interrupted
@@ -1330,38 +618,9 @@ from backend.app.provider_checks import google_maps_geocode_key,firebase_auth_co
 register(ToolDefinition('google_maps_key_check','1.0','Validate tested Google Maps API key behavior',True,True),google_maps_geocode_key)
 register(ToolDefinition('firebase_auth_config_check','1.0','Validate tested Firebase Identity Toolkit configuration',True,True),firebase_auth_config)
 
-class RecoveryRequest(BaseModel):
-    side_effect_class:Literal['read_only','idempotent_mutation','non_idempotent_mutation','external_effect']
-    idempotency_confirmed:bool=False
-@app.post('/api/recovery/decision')
-def recovery_decision(x:RecoveryRequest):return {'data':recover_interrupted(x.side_effect_class,x.idempotency_confirmed).__dict__}
 
-class CheckpointRequest(BaseModel):
-    kind:Literal['ios_login','mac_install']
-    display_name:str
-@app.post('/api/assessments/{aid}/checkpoints')
-def create_checkpoint(aid:str,x:CheckpointRequest):
-    cp=ios_login_checkpoint(x.display_name) if x.kind=='ios_login' else mac_install_checkpoint(x.display_name)
-    with conn() as c:c.execute('INSERT INTO checkpoints(id,assessment_id,run_id,hypothesis_id,kind,title,instructions,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',(cp['id'],aid,None,None,cp['kind'],cp['title'],json.dumps({'steps':cp.get('steps'),'captures':cp.get('captures'),'secret_required':cp.get('secret_required')}),'waiting',now(),now()))
-    emit(aid,'checkpoint.required',cp['title'],cp);return {'data':cp}
 
-@app.get('/api/assessments/{aid}/checkpoints')
-def list_checkpoints(aid:str):
-    with conn() as c:return {'data':[dict(x) for x in c.execute('SELECT * FROM checkpoints WHERE assessment_id=? ORDER BY created_at DESC',(aid,))]}
 
-@app.post('/api/assessments/{aid}/checkpoints/{cpid}/ack')
-def ack_checkpoint(aid:str,cpid:str):
-    """Acknowledge a GENUINE human pause as done (device authorized / login tapped through / install
-    approved) and make the run resumable so the agent can auto-capture what the action unlocked. There is
-    no evidence upload — leads are proven by the agent's own auto-capture, not by a human uploading files."""
-    with conn() as c:
-        cp=c.execute('SELECT * FROM checkpoints WHERE id=? AND assessment_id=?',(cpid,aid)).fetchone()
-        if not cp:raise HTTPException(404,'checkpoint not found')
-        c.execute('UPDATE checkpoints SET status=?,updated_at=? WHERE id=?',('satisfied',now(),cpid))
-        if cp['run_id']:   # a paused run re-enters the autonomous loop on the next /resume
-            c.execute("UPDATE runs SET phase='PENTEST_LOOP',updated_at=? WHERE id=? AND status='paused'",(now(),cp['run_id']))
-    emit(aid,'checkpoint.satisfied',f'Checkpoint {cpid} acknowledged — human action done',{'checkpoint_id':cpid,'hypothesis_id':cp['hypothesis_id']})
-    return {'data':{'checkpoint_id':cpid,'satisfied':True,'run_id':cp['run_id'],'resume_hint':'POST /api/runs/{run_id}/resume to continue'}}
 
 
 from backend.app.package_analysis import installer_script_scan,launch_plist_graph
@@ -1386,26 +645,7 @@ from backend.app.tool_executor import invoke as invoke_registered_tool,Execution
 register(ToolDefinition('storage_candidate_scan','1.0','Find local sensitive-storage candidates'),scan_text_storage)
 register(ToolDefinition('sqlite_inventory','1.0','Inventory application SQLite databases'),sqlite_inventory)
 
-class ToolInvokeRequest(BaseModel):
-    arguments:dict[str,Any]={}
-    target_id:str|None=None
-@app.post('/api/assessments/{aid}/tools/{tool_name}/invoke')
-async def invoke_tool(aid:str,tool_name:str,x:ToolInvokeRequest):
-    allowed=True
-    if x.target_id:
-        with conn() as c:allowed=bool(c.execute("SELECT 1 FROM targets WHERE id=? AND assessment_id=? AND decision='active'",(x.target_id,aid)).fetchone())
-    try:r=await invoke_registered_tool(tool_name,x.arguments,allowed)
-    except (ExecutionError,KeyError,TypeError) as e:raise HTTPException(400,str(e))
-    path=ASSESS/aid/'evidence'/'raw'/f'{uid("TOOL")}.json';path.write_text(json.dumps(r,indent=2,default=str));eid=uid('EV')
-    with conn() as c:c.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?,?)',(eid,aid,f'tool-{tool_name}',f'{tool_name} execution',str(path),sha256(path),now()))
-    emit(aid,'tool.completed',f'{tool_name} completed',{'evidence_id':eid,'fingerprint':r['fingerprint']});return {'data':{'evidence_id':eid,**r}}
 
-class StateRequest(BaseModel): platform:Literal['ios','macos']; state:str
-@app.post('/api/assessments/{aid}/runtime-state')
-def runtime_state(aid:str,x:StateRequest):
-    try:s=validate_state(x.platform,x.state)
-    except ValueError as e:raise HTTPException(400,str(e))
-    emit(aid,'runtime.state',f"Runtime state {x.state}: {s['description']}",s);return {'data':s}
 
 # --- autonomous multi-phase agent loop (budgeted, hypothesis-driven, scope-enforced) ---
 from backend.app import tool_schemas
@@ -1718,5 +958,16 @@ async def agent_loop(aid,rid):
     with conn() as c:a=c.execute('SELECT model FROM assessments WHERE id=?',(aid,)).fetchone()
     runtime=AgentRuntime((a['model'] if a else 'qwen3-14b:40k'),os.getenv('OLLAMA_URL','http://127.0.0.1:11434'))
     await agent_loop_core(aid,rid,runtime)
+
+# --- Route modules (included after every helper above is defined, so each module's
+# `from backend.app.main import ...` resolves without a circular import). Register before the
+# catch-all StaticFiles mount so API paths win over the frontend. ---
+from backend.app.routes import (system as _r_system, device as _r_device, mcp as _r_mcp,   # noqa: E402
+                                tools as _r_tools, checkpoints as _r_checkpoints,
+                                assessments as _r_assessments, results as _r_results,
+                                probes as _r_probes, runs as _r_runs)
+for _rm in (_r_system, _r_device, _r_mcp, _r_tools, _r_checkpoints, _r_assessments, _r_results,
+            _r_probes, _r_runs):
+    app.include_router(_rm.router)
 
 app.mount('/',StaticFiles(directory=str(ROOT/'frontend'),html=True),name='frontend')
