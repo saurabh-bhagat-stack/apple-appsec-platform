@@ -83,28 +83,86 @@ profile forces a checkpoint. Each run tracks a per-assessment **budget** (`budge
 network requests, model turns/failures, no-progress turns) that is persisted on the graph state, restored
 on resume, and halts the run when any limit is reached.
 
-## Running it
+## Requirements
 
-Requirements: Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and (for the autonomous loop) a running
-[Ollama](https://ollama.com) with a Qwen model. The static battery, validation, and reports run fully
-offline; only the decision loop needs Ollama.
+| What | Why | Needed for |
+|------|-----|-----------|
+| **macOS** (Apple Silicon or Intel) | native analyzers shell out to `codesign`, `otool`, `pkgutil`, `hdiutil`, `xar`, `security` | the full static battery (checks that need these degrade to a `blocked` limitation off-macOS rather than failing) |
+| **Python 3.12+** | backend runtime | everything |
+| **[uv](https://docs.astral.sh/uv/)** | dependency + virtualenv manager | everything |
+| **[Ollama](https://ollama.com) + a Qwen model** | drives the autonomous decision loop | *running* an assessment. The static battery, 6-gate validation and PDF reports run fully offline — only the loop needs a model. |
+| Xcode Command Line Tools | provides `codesign` / `otool` / `pkgutil` / `hdiutil` | the full static battery on macOS |
+| Burp Suite Pro *(optional)* | MCP bridge for active HTTP testing | the `authorized_external_mcp` profile |
+| Jailbroken iPhone + Frida *(optional)* | on-device runtime capture | the `authorized_device_runtime` profile |
+
+## Install everything
 
 ```bash
-./setup.sh      # create the venv and install deps
-./start.sh      # launch the API + UI on http://127.0.0.1:8765
-./stop.sh       # stop it
-./test.sh       # run the test suite + repo hygiene
+# 1. uv — the dependency / virtualenv manager (macOS/Linux)
+curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-Configuration (`.env.example`):
+```bash
+# 2. Xcode command-line tools — the native analyzers (codesign/otool/pkgutil/hdiutil)
+xcode-select --install
+```
 
-- `OLLAMA_URL` — default `http://127.0.0.1:11434`
-- `APPLE_APPSEC_DATA` — where assessments, evidence and the SQLite DB live (default
-  `./data` alongside the app; git-ignored)
+```bash
+# 3. Ollama + a Qwen model — only needed to RUN assessments
+brew install ollama            # or download from https://ollama.com
+ollama serve &                 # start the daemon (skip if the Ollama app is running)
+ollama pull qwen3:14b          # any Qwen3 model works; you pick it in the UI under "Models"
+```
 
-The model used for runs is chosen under **Models** (provider + model; set one as the default). New
-assessments use that default. Providers: Ollama (runnable) and MLX (listing only until its inference
-adapter is wired). Default model `qwen3-14b:40k`.
+```bash
+# 4. Clone and set up the platform
+git clone https://github.com/saurabh-bhagat-stack/apple-appsec-platform.git
+cd apple-appsec-platform
+./setup.sh                     # uv sync --extra dev, copies .env.example -> .env, runs ./doctor.sh
+```
+
+`./setup.sh` installs the pinned dependencies into `.venv`, creates your `.env`, and then `./doctor.sh`
+prints a PASS / WARN / FAIL preflight (python, uv, git, sqlite3, ssh/scp; the macOS native tools; whether
+Ollama is reachable). `WARN`s are fine — they just tell you which checks can't run in your environment.
+
+> Prefer `make`? `make setup`, `make start`, `make stop`, `make test` wrap the same scripts.
+
+### Choosing the decision model
+
+The app lists whatever models your Ollama exposes (via `/api/tags`) under the **Models** tab; you select
+one per assessment, or set a default. The built-in fallback default id is **`qwen3-14b:40k`** — a
+Qwen3-14B tag with a 40k-token context window. To create that exact tag (so runs work without hand-picking
+a model) from any Qwen3-14B base:
+
+```bash
+printf 'FROM qwen3:14b\nPARAMETER num_ctx 40960\n' > Modelfile
+ollama create qwen3-14b:40k -f Modelfile
+```
+
+Otherwise just `ollama pull` any Qwen3 model and select it in the UI. Providers: **Ollama** (fully wired,
+runs execute through it) and **MLX** (Apple-Silicon models; listed only until its inference adapter is
+wired, shown honestly as not-runnable).
+
+## Run
+
+```bash
+./start.sh     # launch the API + UI on http://127.0.0.1:8765 (pid in runtime/backend.pid)
+```
+
+```bash
+./stop.sh      # stop the server
+```
+
+`start.sh` boots the server, waits for `GET /api/system/health` to go green, and opens
+<http://127.0.0.1:8765> in your browser — then follow **Using it** below. Logs stream to
+`runtime/backend.log`.
+
+Configuration lives in `.env` (copied from `.env.example` during setup):
+
+- `OLLAMA_URL` — Ollama endpoint, default `http://127.0.0.1:11434`
+- `APPLE_APPSEC_DATA` — where assessments, evidence and the SQLite DB live. `.env.example` sets it to
+  `~/Library/Application Support/AppleAppSec`; if you unset it entirely it falls back to `./data` next to
+  the app. Either location is **git-ignored** and never leaves your machine.
 
 **External tools (MCP).** Register MCP servers under **Connectors** (e.g. Burp Suite Pro's built-in MCP
 at `http://127.0.0.1:9877/mcp`); the client auto-detects standard vs Burp's stateless dialect. The agent
@@ -130,16 +188,25 @@ Open <http://127.0.0.1:8765>:
 
 ## API surface
 
-FastAPI under `/api` (56 endpoints). Key groups: assessments CRUD; `artifacts` (upload);
-`passive-analysis` / `deep-passive-analysis`; `targets` + `scope`; `agent-run` / `runs` (+ `resume` /
-`cancel`); `hypotheses` / `findings` / `coverage` / `evidence` / `audit`; `checkpoints`
-(+ `checkpoints/{id}/evidence`); `budgets`; `events` (SSE); `full-report`; plus a registered-tool catalog
-and individual tool endpoints (http-probe, cors-check, tls-certificate, parameter-probe, importers,
-Hermes toolchain, etc.).
+FastAPI under `/api` (80 endpoints, split into nine domain routers under `backend/app/routes/`). Key
+groups: assessments CRUD; `artifacts` (upload); `passive-analysis` / `deep-passive-analysis`; `targets` +
+`scope`; `agent-run` / `runs` (+ `resume` / `cancel`); `hypotheses` / `findings` / `coverage` / `evidence`
+/ `audit`; `checkpoints` (+ `checkpoints/{id}/evidence`); `budgets`; `events` (SSE); `full-report`; plus
+the 44-tool registered catalog and individual tool endpoints (http-probe, cors-check, tls-certificate,
+parameter-probe, importers, Hermes toolchain, etc.).
 
 ## Layout
 
-- `backend/app/main.py` — API, SQLite schema, the autonomous loop
+- `backend/app/main.py` — thin app assembly: FastAPI setup, config, the MCP / preflight / device service
+  helpers, and router wiring (~495 lines; the former 1,775-line god-module was decomposed into the modules
+  below)
+- `backend/app/db.py` — SQLite connection, schema and migrations
+- `backend/app/schemas.py` — Pydantic request bodies
+- `backend/app/routes/` — the 80 endpoints, in nine domain routers (`system`, `assessments`, `device`,
+  `mcp`, `tools`, `checkpoints`, `results`, `probes`, `runs`)
+- `backend/app/orchestrator.py` — the autonomous loop: stage workers, mode/pipeline gates, agent loop
+- `backend/app/register_tools.py` — the built-in tool catalog (`register_all`): the one place every tool
+  is declared
 - `backend/app/engine.py` — artifact analysis + `OllamaPentester` (model decisions)
 - `backend/app/agent_runtime.py`, `graph_runtime.py` — decision step, phase FSM, budgets
 - `backend/app/validation.py`, `findings.py`, `coverage.py` — gates, correlation, MASVS/API coverage
@@ -153,10 +220,19 @@ Hermes toolchain, etc.).
 
 ## Testing
 
-`./test.sh` (or `uv run pytest -q`) runs the suite, including `tests/test_e2e_pipeline.py`, which drives a
-synthetic IPA through the entire production path — ingest → deep static battery → candidates + coverage →
-scope → autonomous loop (model stubbed) → 6-gate validation → finding → PDF report. Only the model is
-stubbed; every other stage is the real code path.
+```bash
+uv run pytest -q     # the full suite (217 tests)
+```
+
+The suite includes `tests/test_e2e_pipeline.py`, which drives a synthetic IPA through the entire
+production path — ingest → deep static battery → candidates + coverage → scope → autonomous loop (model
+stubbed) → 6-gate validation → finding → PDF report. Only the model is stubbed; every other stage is the
+real code path.
+
+`./test.sh` runs the same suite and then a pre-publish secret-hygiene scan (`scripts/repo_hygiene.py`).
+That scan walks the whole working tree, so it will flag your local `./data` assessments (real IPAs and the
+keys found inside analyzed apps) — expected, since that directory is git-ignored and never committed. Run
+plain `pytest` for day-to-day work; use `./test.sh` as a publish gate.
 
 ## Status & limitations
 
