@@ -25,6 +25,9 @@ MODE_STAGES = {
 SYSTEM_TOOLS = {'ios_locate_containers', 'ios_filesystem_snapshot', 'ios_read_storage_item',
                 'ios_storage_inventory', 'ios_ssh_profile'}
 RUNTIME_TOOLS = {'frida_enumerate_apps', 'frida_recipe', 'frida_run_script'}
+# Research tools (web_search) are knowledge lookups, not target/device activity — they belong to the
+# static stage so a knowledge-gap candidate can be resolved in EVERY mode, Static included.
+RESEARCH_TOOLS = {'web_search'}
 
 
 def stages_for(mode: str) -> list:
@@ -36,6 +39,8 @@ def stages_for(mode: str) -> list:
 def stage_of_tool(name: str, privilege: str = '', network: bool = False) -> str:
     """Which pipeline stage a tool belongs to. Known device tools are mapped by name; otherwise a device
     tool is runtime, a network/MCP tool is dynamic, and everything else (pure build analysis) is static."""
+    if name in RESEARCH_TOOLS or (privilege or '') == 'research':
+        return 'static'
     if name in SYSTEM_TOOLS:
         return 'system'
     if name in RUNTIME_TOOLS:

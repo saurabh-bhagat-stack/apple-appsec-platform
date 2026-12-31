@@ -307,6 +307,22 @@ def evidence(aid:str):
 @app.get('/api/assessments/{aid}/hypotheses')
 def hypotheses(aid:str):
     with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,))]}
+@app.get('/api/assessments/{aid}/candidates')
+def candidates(aid:str):
+    """Candidate leads bucketed by how far auto-resolution got them, so the report is not a pile of
+    'please investigate': validated (became findings), resolved (closed/benign — with the web-search
+    citation when research closed it), and unconfirmed (still needs investigation). Open leads that
+    carry a facts.resolution count as resolved even if still 'needs_work'."""
+    buckets={'validated':[],'resolved':[],'unconfirmed':[]}
+    with conn() as c:rows=[dict(r) for r in c.execute('SELECT * FROM hypotheses WHERE assessment_id=?',(aid,))]
+    for r in rows:
+        f=json.loads(r['facts']) if r.get('facts') else {}
+        item={'id':r['id'],'class':r['class'],'claim':r['claim'],'status':r['status'],'severity':r['severity'],'reason':r['reason'],'resolution':f.get('resolution')}
+        st=r['status']
+        if st=='validated':buckets['validated'].append(item)
+        elif st in ('rejected','expected_behavior','closed') or f.get('resolution'):buckets['resolved'].append(item)
+        else:buckets['unconfirmed'].append(item)
+    return {'data':{**buckets,'counts':{k:len(v) for k,v in buckets.items()}}}
 @app.get('/api/assessments/{aid}/findings')
 def findings(aid:str):
     with conn() as c:return {'data':[dict(r) for r in c.execute('SELECT * FROM findings WHERE assessment_id=?',(aid,))]}
@@ -609,6 +625,9 @@ from backend.app.apple_tools import mac_pkg_expand, mac_dmg_inventory, device_ss
 register(ToolDefinition('safe_extract','1.0','Safely extract ZIP/IPA archives'),safe_extract_zip)
 register(ToolDefinition('plist_parse','1.0','Parse plist inventory'),parse_plists)
 register(ToolDefinition('strings_extract','1.0','Extract endpoints and security candidates'),extract_strings)
+from backend.app import research as _research
+from backend.app.research import web_search as _web_search_fn
+register(ToolDefinition('web_search','1.0','Research an identifier (library/SDK/key-type/entitlement/technique/CVE) on the web to resolve a candidate. Identifier-only: pass typed_arguments.query as a generic name or question; NEVER pass key values, app strings, secrets, URLs, hosts or bundle ids (they are refused). Use it to close a knowledge-gap candidate instead of a human checkpoint.',True,False,'research','read_only',20),_web_search_fn)
 register(ToolDefinition('macho_analyze','1.0','Analyze Mach-O files'),macho_analyze)
 register(ToolDefinition('graphql_introspection','1.0','Run GraphQL introspection',True,True),graphql_introspection)
 register(ToolDefinition('mac_pkg_expand','1.0','Expand macOS package'),mac_pkg_expand)
@@ -1552,10 +1571,10 @@ def assemble_candidate_context(c,a,cand,state,usage,profile):
     facts=json.loads(cand['facts']) if cand.get('facts') else {}
     ev=[redact_text(r['summary'] or '') for r in c.execute('SELECT summary FROM evidence WHERE assessment_id=? ORDER BY created_at DESC LIMIT 15',(a['id'],))]
     gaps=[r['control'] for r in c.execute("SELECT control FROM coverage WHERE assessment_id=? AND status='untested'",(a['id'],))]
-    tools=capabilities.tools_for('artifact',profile)   # static/device tools (network tools are target-only)
+    tools=capabilities.tools_for('artifact',profile)   # static/device tools + web_search (target network tools stay target-only)
     return {'mode':'validate_candidate','application_profile':{'environment':a['environment']},
       'candidate':{'id':cand['id'],'class':cand['class'],'claim':cand['claim'],'required_evidence':facts.get('required_evidence'),'observation':facts.get('observation'),'severity':cand['severity']},
-      'instruction':'Try to produce this candidate\'s required_evidence with an allowed tool, then update_hypothesis using the SAME hypothesis_id and set facts.reproduction, facts.confirmed_impact, facts.realistic_attacker_path, facts.client_reproducible (and facts.impact) once demonstrated. If validation needs a device, runtime state or human action, request a human_checkpoint. If it is expected behavior or not a real issue, close_hypothesis.',
+      'instruction':'Try to produce this candidate\'s required_evidence with an allowed tool, then update_hypothesis using the SAME hypothesis_id and set facts.reproduction, facts.confirmed_impact, facts.realistic_attacker_path, facts.client_reproducible (and facts.impact) once demonstrated. If the candidate hinges on a KNOWLEDGE gap (what an SDK/library/key-type/entitlement/scheme/CVE is or whether it is dangerous), use web_search with an identifier-only query (never values, app strings, secrets, URLs, hosts or bundle ids) and resolve it from the results. If validation genuinely needs a device, runtime state or human action no allowed tool can produce, request a human_checkpoint. If it is expected behavior or not a real issue, close_hypothesis.',
       'open_hypotheses':[{'id':r['id'],'class':r['class'],'claim':r['claim'],'status':r['status']} for r in c.execute("SELECT id,class,claim,status FROM hypotheses WHERE assessment_id=? AND status IN ('open','discovered','needs_work','unvalidated')",(a['id'],))],
       'recent_evidence':ev,'recent_observations':(state.recent_observations or [])[-6:],'chain_so_far':(state.chain or []),'coverage_gaps':gaps,
       'allowed_tools':_tools_block(tools),'mcp_tools':_mcp_block(tools),
@@ -1699,6 +1718,10 @@ async def agent_loop_core(aid,rid,runtime):
                     emit(aid,'error',f'Tool {d.tool_name} failed',{'error':str(e)})
             state.phase='OBSERVE';_persist();return 'continue'
         if d.action in ('update_hypothesis','close_hypothesis'):
+            res=_research.resolution_from_chain(state.chain)   # web-search resolution -> stamp citations so it leaves the "needs investigation" pile
+            if res:
+                d.typed_arguments=dict(d.typed_arguments or {})
+                f=dict(d.typed_arguments.get('facts') or {});f.setdefault('resolution',res);d.typed_arguments['facts']=f
             _upsert_hypothesis(aid,work['target'],d,evidence_list,closed=(d.action=='close_hypothesis'),default_hid=work.get('default_hid'));_record_reason(state,d.action,d);state.phase='REASON';_persist();return 'continue'
         if d.action=='finish_phase':return 'finish'
         return 'continue'

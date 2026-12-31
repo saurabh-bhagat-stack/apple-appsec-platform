@@ -42,7 +42,8 @@ def tools_for(kind: str, profile: str | None) -> list[dict]:
             continue                                      # privileged (device/mcp) tools gated to authorizing profiles
         if d['side_effect_class'] not in allow:
             continue
-        if d.get('network') and kind not in ('http', 'graphql'):
+        # research tools (web_search) are not target traffic — offer them for every target kind, all profiles.
+        if d.get('network') and priv != 'research' and kind not in ('http', 'graphql'):
             continue
         out.append(d)
     return out

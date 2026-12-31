@@ -70,7 +70,37 @@ def build_full_report(path: Path, a: dict, findings: list, coverage: list, hypot
     for x in limitations:
         story.append(Paragraph('• ' + _esc(x), s['BodyText']))
 
-    story += [Paragraph('Technical Hypothesis Appendix', s['Heading1'])]
+    # Candidate leads, bucketed so the report is not a pile of "please investigate": resolved leads
+    # (closed/benign, or carrying a web-search resolution) are separated from the ones still open.
+    def _facts(h):
+        f = h.get('facts')
+        if isinstance(f, str):
+            try:
+                return json.loads(f)
+            except Exception:
+                return {}
+        return f if isinstance(f, dict) else {}
+    resolved, unconfirmed = [], []
     for h in hypotheses:
-        story.append(Paragraph(f"{_esc(h['class'])} - {_esc(h['status'])}: {_esc(h['claim'])}", s['BodyText']))
+        if h.get('status') == 'validated':
+            continue                       # validated leads are the Findings above
+        (resolved if (h.get('status') in ('rejected', 'expected_behavior', 'closed') or _facts(h).get('resolution')) else unconfirmed).append(h)
+
+    story += [Paragraph('Resolved candidates', s['Heading1'])]
+    if resolved:
+        for h in resolved:
+            story.append(Paragraph(f"{_esc(h['class'])} - {_esc(h['status'])}: {_esc(h['claim'])}", s['BodyText']))
+            res = _facts(h).get('resolution')
+            if isinstance(res, dict):
+                cites = ', '.join(res.get('citations') or []) or 'n/a'
+                story.append(Paragraph(f"&nbsp;&nbsp;Resolved via {_esc(res.get('method') or 'research')} — query: {_esc(res.get('query') or '')}; sources: {_esc(cites)}", s['BodyText']))
+    else:
+        story.append(Paragraph('None.', s['BodyText']))
+
+    story += [Paragraph('Unconfirmed — needs investigation', s['Heading1'])]
+    if unconfirmed:
+        for h in unconfirmed:
+            story.append(Paragraph(f"{_esc(h['class'])} - {_esc(h['status'])}: {_esc(h['claim'])}", s['BodyText']))
+    else:
+        story.append(Paragraph('None — every candidate was validated or resolved.', s['BodyText']))
     SimpleDocTemplate(str(path), pagesize=letter).build(story)
