@@ -1,4 +1,7 @@
 # Changelog
+## 0.61.0
+- **Removed the Readiness tab — merged into one "Device & readiness" tab** (0.60.0 only de-duplicated; this finishes the consolidation that was asked for). The Setup group is now **Build · Scope · Device & readiness**. The single tab has three numbered sections: **1 · Capability profile** (authorize which tool classes the agent may run — with a clearer explanation that it's the *authorization* switch, distinct from *scope* which authorizes targets), **2 · Jailbroken device** (register host/SSH/password/bundle + Detect apps), and **3 · Environment readiness** (the full host+device preflight check list with Fix column, the FULL/PARTIAL/BLOCKED level, identity, and Auto-heal/Re-check). The device-only status subset and the duplicate register form are gone; `healReadiness`/Re-check now return to this tab. Cache-bust v36.
+- Verified live in the pane: Setup shows no separate Readiness; Device & readiness renders all three sections with the complete 11-check environment list. Backend unaffected — 224 tests pass, hygiene PASS.
 ## 0.60.0
 - **Consolidated the Readiness and Device tabs** (they overlapped — both carried a device-registration form and both showed preflight status). Now each has one clear job:
   - **Device** is the single place to **set up + authorize** on-device capture: the capability-profile authorization card, the jailbroken-device registration form (host/SSH/password/bundle + Detect apps), and the device-relevant status rows — with a link to Readiness for the full checks.
