@@ -11,7 +11,7 @@ _FILES = {
     _CONT + '/Library/Preferences/com.doitbest.app.plist':
         '<plist><dict><key>session_token</key><string>abc1234567890SECRETXYZ</string></dict></plist>',
     _CONT + '/Documents/profile.json':
-        '{"email":"victim@example.com","auth":"Bearer longlivedtokenvalue1234567890"}',
+        '{"email":"victim@example.com","auth":"Bearer longlivedtokenvalue1234567890"}',  # hygiene:allow (synthetic fixture token)
     _CONT + '/Library/Caches/thumb.bin': 'nothing-interesting-here',
 }
 

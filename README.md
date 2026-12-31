@@ -230,9 +230,9 @@ stubbed) → 6-gate validation → finding → PDF report. Only the model is stu
 real code path.
 
 `./test.sh` runs the same suite and then a pre-publish secret-hygiene scan (`scripts/repo_hygiene.py`).
-That scan walks the whole working tree, so it will flag your local `./data` assessments (real IPAs and the
-keys found inside analyzed apps) — expected, since that directory is git-ignored and never committed. Run
-plain `pytest` for day-to-day work; use `./test.sh` as a publish gate.
+The scan only inspects **git-tracked** files, so your local `./data` assessments (real IPAs and the keys
+found inside analyzed apps) are never flagged — that directory is git-ignored. A line that must legitimately
+carry a secret-shaped value, such as a synthetic test token, opts out with an inline `hygiene:allow` marker.
 
 ## Status & limitations
 
